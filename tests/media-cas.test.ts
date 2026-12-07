@@ -125,6 +125,11 @@ test("media CAS: stale-row sweep releases media refs and mappings (full re-inges
         const mTxt = mkMsg("m-txt", "plain turn");
         store.ingestSession(planIngest(mkSession("sess-sweep", [mImg, mTxt])), undefined, { completeLog: true });
         assert.equal(store.mediaRefCount(IMG_B64), 1, "one media reference before re-ingest");
+        const selectMedia = (store as unknown as { db: { prepare(q: string): { all(...a: unknown[]): { seq: number }[] } } })
+            .db.prepare("SELECT seq FROM message_media WHERE session_id = ?");
+        const imageSeq = store.getMessages("sess-sweep").find((row) => row.msgId === mImg.id)?.seq;
+        assert.notEqual(imageSeq, undefined);
+        assert.deepEqual(selectMedia.all("sess-sweep").map((row) => row.seq), [imageSeq]);
 
         // The session's raw tail no longer contains the image message: the
         // full path sweeps the stale row into a #4390 historian tombstone —
@@ -134,9 +139,7 @@ test("media CAS: stale-row sweep releases media refs and mappings (full re-inges
         store.ingestSession(planIngest(mkSession("sess-sweep", [mTxt])), undefined, { completeLog: true });
 
         assert.equal(store.mediaRefCount(IMG_B64), 0, "swept message released its media ref");
-        const mappings = (store as unknown as { db: { prepare(q: string): { all(...a: unknown[]): { n: number }[] } } })
-            .db.prepare("SELECT COUNT(*) AS n FROM message_media WHERE session_id = ?").all("sess-sweep");
-        assert.equal(mappings[0].n, 0, "swept media mappings deleted");
+        assert.deepEqual(selectMedia.all("sess-sweep"), [], "swept media mappings deleted");
         const rows = (store as unknown as { db: { prepare(q: string): { all(...a: unknown[]): { n: number; retired: number }[] } } })
             .db.prepare("SELECT COUNT(*) AS n, SUM(CASE WHEN retired_at IS NULL THEN 1 ELSE 0 END) AS retired FROM messages WHERE session_id = ?").all("sess-sweep");
         assert.equal(rows[0].n, 2, "historian keeps both rows (one live, one tombstoned)");
@@ -147,9 +150,13 @@ test("media CAS: stale-row sweep releases media refs and mappings (full re-inges
         // refcount are re-established by the re-ingest — no manual repair.
         store.ingestSession(planIngest(mkSession("sess-sweep", [mImg, mTxt])), undefined, { completeLog: true });
         assert.equal(store.mediaRefCount(IMG_B64), 1, "reactivated message re-owns its media ref");
-        const live = (store as unknown as { db: { prepare(q: string): { all(...a: unknown[]): { n: number }[] } } })
-            .db.prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id = ? AND retired_at IS NULL").all("sess-sweep");
-        assert.equal(live[0].n, 2, "both rows live again after rewind-redo");
+        const live = store.getMessages("sess-sweep");
+        assert.equal(live.length, 2, "both rows live again after rewind-redo");
+        assert.equal(live.find((row) => row.msgId === mImg.id)?.content, JSON.stringify(mImg), "the restored message hydrates the image");
+        assert.deepEqual(selectMedia.all("sess-sweep").map((row) => row.seq), [imageSeq], "the media mapping retains the original sequence");
+        store.ingestSession(planIngest(mkSession("sess-sweep", [mImg, mTxt])), undefined, { completeLog: true });
+        assert.equal(store.mediaRefCount(IMG_B64), 1, "resending the restored message keeps just one media reference");
+        assert.deepEqual(selectMedia.all("sess-sweep").map((row) => row.seq), [imageSeq]);
         store.close();
     } finally {
         try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* Windows stray handles */ }

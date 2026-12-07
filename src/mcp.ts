@@ -350,14 +350,19 @@ export function _resetClaudeSessionResolverForTest(): void {
 
 const ERR_TOOL = -32602;
 
+interface McpStdioOptions {
+    degraded?: string;
+    resolveCallSession?: (meta: Record<string, unknown> | undefined) => string | { error: string } | undefined;
+}
+
 async function handleMessage(msg: {
     id?: JsonRpcId;
     method?: string;
     params?: {
-        _meta?: { ui?: { sessionId?: string }; threadId?: unknown; "claudecode/toolUseId"?: unknown };
+        _meta?: { ui?: { sessionId?: string }; threadId?: unknown; "claudecode/toolUseId"?: unknown } & Record<string, unknown>;
         [k: string]: unknown;
     };
-}): Promise<void> {
+}, { degraded, resolveCallSession }: McpStdioOptions): Promise<void> {
     const { id = null, method } = msg;
     const params = typeof msg.params === "object" && msg.params !== null ? msg.params : {};
     switch (method) {
@@ -372,7 +377,7 @@ async function handleMessage(msg: {
             const fromMeta = params._meta?.ui?.sessionId?.trim();
             if (fromMeta) conversationId ??= fromMeta;
             initialized = true;
-            if (conversationId && !registeredConversations.has(conversationId)) {
+            if (degraded === undefined && conversationId && !registeredConversations.has(conversationId)) {
                 const registerFetch = fetch(`${resolveProxyOrigin()}/__bili/plugin/register`, {
                     method: "POST",
                     headers: { "content-type": "application/json" },
@@ -406,7 +411,7 @@ async function handleMessage(msg: {
                 sendError(id, -32002, "server not initialized");
                 return;
             }
-            if (degradedReason !== undefined) {
+            if (degraded !== undefined) {
                 // #1892: idle shim — advertise nothing rather than blocking on
                 // (or erroring against) an origin that is not there.
                 sendResult(id, { tools: [] });
@@ -427,10 +432,16 @@ async function handleMessage(msg: {
                 sendError(id, ERR_TOOL, "params.name is required");
                 return;
             }
-            if (degradedReason !== undefined) {
-                sendResult(id, { content: [{ type: "text", text: `bili is idle: ${degradedReason}` }], isError: true });
+            if (degraded !== undefined) {
+                sendResult(id, { content: [{ type: "text", text: `bili is idle: ${degraded}` }], isError: true });
                 return;
             }
+            const session = resolveCallSession?.(params._meta);
+            if (typeof session === "object") {
+                sendResult(id, { content: [{ type: "text", text: `bili tool error: ${session.error}` }], isError: true });
+                return;
+            }
+            const callSessionId = session;
             // #760: per-call conversation_id — the model copies the id the
             // proxy printed in its notes ("your bili conversation id: …").
             // Overrides the default binding (env/meta); stripped before
@@ -453,7 +464,7 @@ async function handleMessage(msg: {
             // `conversationId` below. _meta.sessionId (transient run id) is
             // deliberately not consumed.
             const metaThreadId = params._meta?.threadId;
-            const nativeThreadId = typeof metaThreadId === "string" && metaThreadId.trim().length > 0 ? metaThreadId.trim() : undefined;
+            const nativeThreadId = callSessionId === undefined && typeof metaThreadId === "string" ? metaThreadId.trim() || undefined : undefined;
             // #4580: Claude Code (≥2.1.308) stamps the originating tool_use id
             // on every tools/call via _meta["claudecode/toolUseId"] — including
             // Task-subagent calls, whose traffic lives in a different proxy
@@ -464,20 +475,18 @@ async function handleMessage(msg: {
             // binding — the proxy resolves the id against its own witness of
             // the outbound stream.
             const metaToolUseId = params._meta?.["claudecode/toolUseId"];
-            const hostToolUseId = typeof metaToolUseId === "string" && metaToolUseId.trim().length > 0 ? metaToolUseId.trim() : undefined;
-            // A native caller counts as "bound" for the search-target
-            // exception (#841 extended by #2024): the call routes to the
-            // native thread while args.conversation_id stays the read-only
-            // target — even when no env/default binding exists (previously
-            // the target would have been mistaken for the caller).
-            const keepForSearch = tool === "search_context" && perCall.length > 0 && (nativeThreadId !== undefined || (typeof conversationId === "string" && conversationId.length > 0));
+            const hostToolUseId = callSessionId === undefined && typeof metaToolUseId === "string" ? metaToolUseId.trim() || undefined : undefined;
+            // A per-call host session counts as bound for the search-target
+            // exception (#841): args.conversation_id stays the read-only target.
+            const hostConversationId = callSessionId ?? nativeThreadId;
+            const keepForSearch = tool === "search_context" && perCall.length > 0 && (hostConversationId !== undefined || Boolean(conversationId));
             const args = { ...rawArgs };
             if (!keepForSearch) delete args.conversation_id;
-            const routeOverride = nativeThreadId ?? (keepForSearch ? undefined : perCall || undefined);
+            const routeOverride = hostConversationId ?? (keepForSearch ? undefined : perCall || undefined);
             // #6361: before forwarding, re-point the default binding at the
             // host's current session id if claude /clear moved it (identity
             // hosts only; a routeOverride above still wins for THIS call).
-            maybeRebindConversation();
+            if (callSessionId === undefined) maybeRebindConversation();
             // #1685: with no binding and no per-call id, forward anyway — the
             // proxy routes the id-less POST itself (outbound tool_use witness,
             // else single-active arbitration) and answers a loud 400 when it
@@ -518,7 +527,7 @@ async function handleMessage(msg: {
             sendError(id, -32601, `method not found: ${method ?? "(none)"}`);
     }
 }
-async function mcpMain(): Promise<void> {
+async function mcpMain(opts: McpStdioOptions = {}): Promise<void> {
     let buf = "";
     process.stdin.setEncoding("utf8");
     process.stdin.on("data", (chunk: string) => {
@@ -535,24 +544,16 @@ async function mcpMain(): Promise<void> {
                 continue;
             }
             if (parsed && typeof parsed === "object") {
-                void handleMessage(parsed as Parameters<typeof handleMessage>[0]);
+                void handleMessage(parsed as Parameters<typeof handleMessage>[0], opts);
             }
         }
     });
     process.stdin.on("end", () => process.exit(0));
 }
 
-/** Set when this shim serves WITHOUT a live proxy behind it (#1892,
- *  zcode mcp-entry): tools/list answers an empty list instead of timing out
- *  against a dead origin, and tools/call returns a loud isError explaining
- *  why. The process stays a valid MCP server so the host handshake completes
- *  instead of seeing the child die pre-initialize. */
-let degradedReason: string | undefined;
-
 /** CLI entry (`bili mcp`): the stdio loop keeps the process alive. */
-export function runMcpStdio(opts: { degraded?: string } = {}): void {
-    degradedReason = opts.degraded;
-    void mcpMain();
+export function runMcpStdio(opts: McpStdioOptions = {}): void {
+    void mcpMain(opts);
 }
 
 // Direct entry (dist/mcp.js spawned by the injected MCP config, or the ts

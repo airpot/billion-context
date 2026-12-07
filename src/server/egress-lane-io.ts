@@ -217,8 +217,12 @@ export function resolveEgressAuthority(args: {
     core: BiliMessage[];
     log: LaneLog;
     armed: boolean;
+    /** A validated envelope create is fresh client truth. It may recover from
+     * a probe mismatch, while append and ordinary turns retain the strict
+     * probe-failure no-write behavior. */
+    reanchor?: boolean;
 }): EgressAuthorityOutcome {
-    const { session, st, sessionId, core, log, armed } = args;
+    const { session, st, sessionId, core, log, armed, reanchor = false } = args;
     // #7574: a session latched as unreadable stays failed until an operator
     // resets its log (admin route). Retrying the 17 replay scans on every
     // request would add seconds to each attempt and still end here.
@@ -303,7 +307,10 @@ export function resolveEgressAuthority(args: {
     const base = rebuildCoreFromLog(base0.view) ?? [];
     if (base.length === 0 || !egressAuthorityProbe(base, core, sessionId, log)) {
         if (base.length > 0) {
-            log("warn", `[${sessionId}] egress-authority: probe failed — flow NOT advanced this turn; legacy bytes served (re-attempts next turn)`);
+            log("warn", `[${sessionId}] egress-authority: probe failed${reanchor ? " on validated create; rebasing to the client's fresh truth" : " — flow NOT advanced this turn; legacy bytes served (re-attempts next turn)"}`);
+        }
+        if (reanchor) {
+            return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: core, recordCore: core };
         }
         return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: null };
     }
@@ -329,6 +336,9 @@ export function recordAuthorityTurn(
     log: LaneLog,
     blockLedger?: EgressBlockLedgerInput,
     armed = false,
+    // Only a validated envelope create supplies the D-gate reanchor exemption.
+    // Identity and update checks still run before that exemption.
+    reanchor = false,
 ): BiliMessage[] | null {
     if (outcome.recordCore === null) return null;
     try {
@@ -342,6 +352,7 @@ export function recordAuthorityTurn(
             nowMs: Date.now(),
             blockLedger,
             armed,
+            reanchor,
         });
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity

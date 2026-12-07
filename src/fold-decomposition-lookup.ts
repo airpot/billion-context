@@ -47,10 +47,12 @@ function defaultSource(): DecompositionSource {
 
 /** Wire-site convenience: build the wire-id set and run the lookup in one
  *  call (used by all four prepare-* lanes). */
-export function storedMessagesFor(session: Session, sessionId: string, msgs: readonly CoreMessage[]): CoreMessage[] | undefined {
+export function storedMessagesFor(
+    session: Session, sessionId: string, msgs: readonly CoreMessage[], deferTried?: (commit: () => void) => void,
+): CoreMessage[] | undefined {
     const wireIds = new Set<string>();
     for (const m of msgs) if (m.id !== undefined) wireIds.add(m.id);
-    return resolveStoredDecompositions(session, sessionId, wireIds);
+    return resolveStoredDecompositions(session, sessionId, wireIds, undefined, deferTried);
 }
 
 /** #5142: raw-row source for the expected-rebase backfill — fold-reconcile
@@ -71,6 +73,7 @@ export function resolveStoredDecompositions(
     sessionId: string,
     wireIds: ReadonlySet<string>,
     source: DecompositionSource = defaultSource(),
+    deferTried?: (commit: () => void) => void,
 ): CoreMessage[] | undefined {
     const metadata = session.metadata;
     if (metadata === undefined) return undefined;
@@ -90,15 +93,18 @@ export function resolveStoredDecompositions(
     if (needed.length === 0) return undefined;
     const rows = source.rows(sessionId, needed);
     if (rows === null) return undefined; // index unavailable: retry next pass
-    for (const id of needed) tried[id] = 1;
+    const nextTried = { ...tried };
+    for (const id of needed) nextTried[id] = 1;
     const pruned: Record<string, number> = {};
     let n = 0;
-    for (const [id, v] of Object.entries(tried)) {
+    for (const [id, v] of Object.entries(nextTried)) {
         if (!anchors[id]) continue;
         pruned[id] = v;
         if (++n >= MAX_TRIED) break;
     }
-    metadata[TRIED_METADATA_KEY] = pruned;
+    const commit = () => { metadata[TRIED_METADATA_KEY] = pruned; };
+    if (deferTried) deferTried(commit);
+    else commit();
     // Latest seq per id wins (edits append rows); neighbors stay in so rc
     // pairs keep adjacency for turn-key derivation. Unparseable rows are
     // auxiliary-evidence misses, not errors — count them, don't throw.

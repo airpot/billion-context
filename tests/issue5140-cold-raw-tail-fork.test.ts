@@ -135,7 +135,7 @@ async function getSnapshot(h: Handle, id: string): Promise<{ status: number; bod
     return { status: r.status, body: (await r.json()) as Snapshot };
 }
 
-test("#5140 shadow: non-retained parent forks from the intact unified raw tail after a cold restart", async () => {
+test("#5140 shadow: non-retained parent forks from the intact unified raw tail after a cold restart", async (t) => {
     // Phase 1 — build a NON-retained parent on an isolated shadow data root.
     const h1 = await harness("shadow");
     const dir = h1.dir;
@@ -169,6 +169,20 @@ test("#5140 shadow: non-retained parent forks from the intact unified raw tail a
         const coldSession = listSessions().find((s) => s.id === cold.body.sessionId)!;
         assert.equal(coldSession.pluginSnapshot, undefined, "GET must not establish permanent raw retention");
         assert.equal(coldSession.metadata.publicSnapshotRetained, undefined, "GET must not mark the parent retained");
+
+        const rows = t.mock.method(h2.store, "unifiedTailViewRows");
+        const readSeqs = h2.store.unifiedTailSeqs.bind(h2.store);
+        const seqs = t.mock.method(h2.store, "unifiedTailSeqs", (id: string) => readSeqs(id)?.slice(0, -1) ?? null);
+        const status = () => fetch(`${h2.origin}/__bili/plugin/status?conversationId=${PARENT}`);
+        const missing = await status();
+        assert.equal(missing.status, 200);
+        assert.equal((await missing.json() as { sessionRevision: string | null }).sessionRevision, null);
+        assert.equal(rows.mock.callCount(), 0, "a short tail pointer list proves the fork source incomplete");
+        seqs.mock.restore();
+        const current = await status();
+        assert.equal(current.status, 200);
+        assert.equal((await current.json() as { sessionRevision: string | null }).sessionRevision, cold.body.parentRevision);
+        assert.equal(rows.mock.callCount(), 1, "matching pointers still require a full source check");
 
         const ordered = cold.body.orderedMessages!;
         const fork = await fetch(`${h2.origin}/__bili/plugin/fork`, {

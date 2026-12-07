@@ -7,7 +7,7 @@ import type { ResolvedKernelConfig } from "./compress-settings.js";
 import { applyRanges, externalSummaryBreakerRefusal, recordExternalSummaryFailure, noVisibleContextRefusal, normalizeRangeOrder, recoverEvictedView, supersededRefRejection, type RewriteCtx } from "./stream.js";
 import { compressResult, type ProxyToolResult } from "./proxy-tool-result.js";
 import { imagePlaceholders } from "./image-note.js";
-import { describeExternalSummaryFailure, externalSummaryFailureAdvice, summaryLengthBudgetClause, type SummaryWork } from "./external-summary.js";
+import { describeExternalSummaryFailure, externalSummaryFailureAdvice, observeSummaryDispatch, summaryLengthBudgetClause, type SummaryWork } from "./external-summary.js";
 import { newExternalCallId } from "./external-summary-marker.js";
 
 // Re-exported for callers that historically imported it here; the canonical
@@ -122,8 +122,23 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
         if (!hasProbeChanges) return applyRanges({ ...parsed, ranges: probes }, ctx);
         return compressResult("[Compression FAILED: no selected range passed the existing kernel protection checks. Nothing compressed.]", "refused", 0);
     }
-    const batch = await plan.summarize(work, signal);
-    if (signal?.aborted || ctx.session.state !== state || ctx.session.revisionEpoch !== revision) return compressResult("[Compression FAILED: cancelled or session changed while generating external summaries. Nothing compressed.]", "refused", 0);
+    // Results can omit later ranges and attempts can be recorded before the
+    // candidate runs. Observe this batch's candidate calls at the executor.
+    const observed = observeSummaryDispatch(work);
+    let batch;
+    try { batch = await plan.summarize(observed.work, signal); }
+    finally { observed.dispose(); }
+    if (!observed.observation.attached || (!observed.observation.started && batch.results.some((result) => result.status === "success"))) {
+        return compressResult("[Compression FAILED: external summary dispatch observation unavailable. Nothing compressed.]", "refused", 0);
+    }
+    if (signal?.aborted || ctx.session.state !== state || ctx.session.revisionEpoch !== revision) {
+        if (signal?.aborted && ctx.session.state === state && ctx.session.revisionEpoch === revision && observed.observation.started) {
+            const advice = "the call ended after an external summary candidate started, before compression finished; if the host timed out, raise the host's tool timeout or lower budget.targetTimeoutMs / budget.totalTimeoutMs";
+            const guard = recordExternalSummaryFailure(ctx, parsed.ranges, advice);
+            return compressResult(`[Compression FAILED: the caller cancelled while generating external summaries. Nothing compressed. ${advice}]${guard}`, "refused", 0);
+        }
+        return compressResult("[Compression FAILED: cancelled or session changed while generating external summaries. Nothing compressed.]", "refused", 0);
+    }
     const successful: ParsedRange[] = [];
     for (const [index, result] of batch.results.entries()) {
         if (result.status === "success") successful.push({ ...valid[index], summary: result.summary, compressCallId: newExternalCallId() });

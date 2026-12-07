@@ -517,6 +517,7 @@ type StoreDriftOutcome =
     | "unmanaged"
     | "self"
     | "foreign-live"
+    | "pinned"
     | "repointed-self"
     | "repointed-replacement"
     | "reverted-direct";
@@ -550,18 +551,20 @@ export async function repairSharedStoreDrift(opts: StoreDriftOptions): Promise<S
     const dataDir = opts.dataDir ?? resolveZcodeDataDir(env);
     const current = detectCurrentZcodeOrigin(dataDir, env);
     if (!current) return "unmanaged";
-    if (current === opts.selfOrigin) return "self";
+    const explicitAttach = nativeAttachOrigin(env);
+    const origin = explicitAttach ?? opts.selfOrigin;
+    if (current === origin) return "self";
     if (await probe(current)) return "foreign-live";
     log(`shared store points at dead instance ${current} — repairing`);
     const policy = zcodePolicyFromEnv(env);
-    if (await probe(opts.selfOrigin)) {
-        const routed = await routeZcodeConfig({ origin: opts.selfOrigin, env, dataDir: opts.dataDir, log, policy });
+    if (await probe(origin)) {
+        const routed = await routeZcodeConfig({ origin, env, dataDir: opts.dataDir, log, policy });
         if (routed) {
             await activateZcodePluginMode(routed, { env, dataDir: opts.dataDir, log });
-            log(`store repaired → ${opts.selfOrigin}`);
+            log(`store repaired → ${origin}`);
             return "repointed-self";
         }
-    } else {
+    } else if (explicitAttach === undefined) {
         const replacement = await (opts.findReplacement ?? defaultFindReplacement)();
         if (replacement) {
             const routed = await routeZcodeConfig({ origin: replacement.origin, env, dataDir: opts.dataDir, log, policy });
@@ -572,12 +575,13 @@ export async function repairSharedStoreDrift(opts: StoreDriftOptions): Promise<S
             }
         }
     }
+    if (explicitAttach !== undefined) return "pinned";
     unrouteZcode({ env, dataDir: opts.dataDir, log });
     log(`store reverted to direct upstream (${current} is dead)`);
     return "reverted-direct";
 }
 
-type ExitHandoffOutcome = "not-ours" | "handed-off" | "reverted-direct";
+type ExitHandoffOutcome = "not-ours" | "pinned" | "handed-off" | "reverted-direct";
 
 interface ExitHandoffOptions {
     readonly ownOrigin: string;
@@ -594,6 +598,7 @@ export async function handoffZcodeRoutingOnExit(opts: ExitHandoffOptions): Promi
     const dataDir = opts.dataDir ?? resolveZcodeDataDir(env);
     const current = detectCurrentZcodeOrigin(dataDir, env);
     if (!current || current !== opts.ownOrigin) return "not-ours";
+    if (nativeAttachOrigin(env) === opts.ownOrigin) return "pinned";
     const replacement = await (opts.findReplacement ?? defaultFindReplacement)();
     if (replacement) {
         const routed = await routeZcodeConfig({ origin: replacement.origin, env, dataDir: opts.dataDir, log, policy: zcodePolicyFromEnv(env) });

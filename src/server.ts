@@ -1915,6 +1915,17 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     const onSigterm = () => shutdown("SIGTERM");
     const onSigint = () => shutdown("SIGINT");
     const onSigbreak = () => shutdown("SIGBREAK");
+    const onExit = (code: number): void => {
+        const state = shuttingDown ? "graceful-shutdown-in-flight" : "NO graceful shutdown started";
+        const message = `process exiting (code ${code}; ${state}; pid ${process.pid}, id ${instanceId.slice(0, 8)}) — the sidecar will no longer answer requests (#8210)`;
+        try { log("info", message); } catch { /* best effort */ }
+        // The normal logger uses an asynchronous stream, which cannot drain from an exit handler.
+        const file = opts.log ? getLogPath() : undefined;
+        if (file) {
+            try { fs.appendFileSync(file, `${logTimestamp()} [info] [v=${VERSION}] ${message}\n`, "utf8"); }
+            catch { try { fs.writeSync(2, `[bili] ${message}\n`); } catch { /* best effort */ } }
+        }
+    };
     let processHandlersInstalled = false;
     function installProcessHandlers(): void {
         if (processHandlersInstalled) return;
@@ -1925,6 +1936,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         process.on("SIGINT", onSigint);
         // Windows service managers deliver SIGBREAK instead of SIGTERM.
         if (process.platform === "win32") process.on("SIGBREAK", onSigbreak);
+        process.on("exit", onExit);
     }
     const removeProcessHandlers = (): void => {
         if (!processHandlersInstalled) return;
@@ -1941,6 +1953,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         process.removeListener("SIGTERM", onSigterm);
         process.removeListener("SIGINT", onSigint);
         if (process.platform === "win32") process.removeListener("SIGBREAK", onSigbreak);
+        process.removeListener("exit", onExit);
     };
     // A closed embedded server must not retain signal-driven shutdown of the
     // hosting process. Port-claim retries can close and re-listen this server.
@@ -2126,6 +2139,8 @@ export type Prepared = {
      *  the wire — the lane hands it over here. Identity only (cmd + anchorId +
      *  entry count), no message payloads. */
     envDebug?: { cmd: "create" | "append"; anchorId?: string; entries: number };
+    /** Number of client-provided body message IDs before header or harvest stamping (#8100). */
+    inboundBodyMsgIdsCount?: number;
     responsesTextProtocol?: boolean;
     resetAfterSuccess?: boolean;
     responsesProjection?: ResponsesProjection;

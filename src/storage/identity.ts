@@ -83,26 +83,24 @@ export function splitMediaContent(content: string): { content: string; hash: str
  *  late (#4316 PR2/3 stamps the in-memory canonical during the wrap-up),
  *  not logical content — keeping it would re-mint the row identity on
  *  every turn and re-append the whole view as fresh rows. */
-function identityInputOf(raw: string): string {
-    let parsed: { id?: unknown; wireIndex?: unknown; ledgerSeq?: unknown } | null;
-    try {
-        parsed = JSON.parse(raw) as { id?: unknown; wireIndex?: unknown; ledgerSeq?: unknown } | null;
-    } catch {
-        return raw;
+function identityInputOf(raw: string, parsed: unknown): string {
+    if (parsed === undefined) {
+        try {
+            parsed = JSON.parse(raw);
+        } catch {
+            return raw;
+        }
     }
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return raw;
-    if (parsed.id === undefined && parsed.wireIndex === undefined && parsed.ledgerSeq === undefined) return raw;
-    delete parsed.id;
-    delete parsed.wireIndex;
-    delete parsed.ledgerSeq;
-    return JSON.stringify(parsed);
+    const row = parsed as { id?: unknown; wireIndex?: unknown; ledgerSeq?: unknown };
+    if (row.id === undefined && row.wireIndex === undefined && row.ledgerSeq === undefined) return raw;
+    const { id, wireIndex, ledgerSeq, ...logicalContent } = row;
+    return JSON.stringify(logicalContent);
 }
 
-/** Identity from a STORED content column (already media-split; may still
- *  carry id/wireIndex from pre-#4390 bytes). Strip and media-split
- *  commute, so this equals the identity the live intern pass computes for
- *  the same message — the migration backfill and the direct-caller
- *  fallbacks in store.ts rely on that equivalence. */
-export function identityOfStoredContent(content: string): string {
-    return sha256Hex(identityInputOf(content));
+/** Identity from the STORED, media-split bytes. A caller that already parsed
+ *  those exact bytes can supply that value. Media rewrites require a fresh
+ *  parse so the identity follows the same bytes as migration and readback. */
+export function identityOfStoredContent(content: string, parsed?: unknown): string {
+    return sha256Hex(identityInputOf(content, parsed));
 }

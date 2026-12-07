@@ -90,7 +90,7 @@ import { noteSessionLaneSwitch } from "./session-lane.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { prepareResponses, prepareResponsesCompact } from "./prepare-responses.js";
 import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, logDumpFailure, logUnrecognizedPath } from "./observability.js";
-import { yieldToEventLoop } from "../yield-loop.js";
+import { yieldBeforeHeavyStep, yieldToEventLoop } from "../yield-loop.js";
 import { adminGateDenial, handleAdminRoute, isManagementPath } from "./admin.js";
 import { handleIncrementalTurn, handleIncrementalProbe, incrementalTurnBodyShape, incrementalTurnsEnabled, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_PATH } from "../incremental-lane.js";
 import { handlePluginRender, PLUGIN_RENDER_PATH } from "../plugin-render.js";
@@ -808,6 +808,8 @@ async function handleRequest(
             }
         }
     }
+    const largePreparation = parsed !== null && bodyBuffer.length >= 8 * 1024 * 1024;
+    if (largePreparation) await yieldToEventLoop();
     // #7168/#7439: intercept DSH client extensions (default) — strip top-level
     // `dsh_*` so the 8 MiB `dsh_session_log` is never forwarded upstream. Gated by
     // the `passDshExtensions` rollout flag (default OFF = strip); release it once
@@ -2044,6 +2046,7 @@ async function handleRequest(
             : clientConversationHeader(req.headers);
         // #4942: async seam — on network storage backends a memory miss must
         // be able to reload from the DB instead of starting a fresh session.
+        if (largePreparation && !peekSession(sessionId)) await yieldBeforeHeavyStep();
         const session = await getSessionAsync(sessionId, { protocol, upstreamOrigin, label: clientLabel ?? (anonAffinity ? `prefix-affinity ${anonAffinity.tailHash.slice(0, 8)}` : undefined) });
         memProbe(opts.debug, log, sessionId, "inbound-parsed", bodyBuffer.length);
         // #5490: the first-sight warn above needs no session identity; this one
@@ -3042,6 +3045,7 @@ async function handleRequest(
                 originalMessages: [],
                 protocol,
                 model: throttleModel,
+                inboundBodyMsgIdsCount: stampedInboundMsgIds?.length,
                 stream: protocol === "google"
                     ? googlePathKind(urlPath) === "stream-generate"
                     : protocol === "anthropic" && vertexModel !== undefined
@@ -3339,6 +3343,7 @@ async function handleRequest(
         // window). Released in the outer finally after forward completes.
         acquireInFlight(session);
         try {
+            if (largePreparation) await yieldBeforeHeavyStep();
             // #970: lock covers ONLY the fast state-mutating prep (prepare +
             // preflight). forward() runs UNLOCKED below on purpose — holding it
             // here would head-of-line-block every concurrent request sharing this
@@ -3951,6 +3956,9 @@ async function handleRequest(
             }
             if (pendingForward) {
                 forwarded = true;
+                if (pendingForward.prepared && stampedInboundMsgIds !== undefined) {
+                    pendingForward.prepared.inboundBodyMsgIdsCount = stampedInboundMsgIds.length;
+                }
                 // #1195: wire clients (omp/pi on the plain proxy path) treat an
                 // upstream overflow 400 as fatal and end the session — the armed
                 // emergency shrink then never gets its "next turn". When forward()

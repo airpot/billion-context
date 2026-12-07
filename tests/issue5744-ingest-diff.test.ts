@@ -24,7 +24,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { UnifiedStore, sha256Hex } from "../src/storage/store.ts";
 import { UnifiedShadow } from "../src/storage/shadow.ts";
-import type { LegacySessionLike } from "../src/storage/ingest.ts";
+import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
+import type { SqliteDatabase } from "../src/storage/driver.ts";
 import type { CoreMessage, CompressionBlock } from "../kernel/src/types.js";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -121,6 +122,7 @@ function mkLegacy(id: string, count: number, ccrVary: number, mutateBlock: numbe
 interface Meters {
     ccr: () => number;
     blocks: () => number;
+    blockStatements: () => readonly string[];
     reset: () => void;
     dispose: () => void;
 }
@@ -131,33 +133,26 @@ function instrument(store: UnifiedStore): Meters {
     }).db;
     const orig = (db.prepare as (q: string) => { run(...a: unknown[]): unknown; get(...a: unknown[]): unknown; all(...a: unknown[]): unknown }).bind(db);
     let ccr = 0;
-    let blocks = 0;
+    const blockStatements: string[] = [];
     db.prepare = ((q: string) => {
         const stmt = orig(q);
         const isCcr = q.includes("ccr_entries");
         const isBlocks = /\bblocks\b/.test(q);
+        const record = () => {
+            if (isCcr) ccr += 1;
+            if (isBlocks) blockStatements.push(q);
+        };
         return {
-            run: (...args: unknown[]) => {
-                if (isCcr) ccr += 1;
-                if (isBlocks) blocks += 1;
-                return stmt.run(...args);
-            },
-            get: (...args: unknown[]) => {
-                if (isCcr) ccr += 1;
-                if (isBlocks) blocks += 1;
-                return stmt.get(...args);
-            },
-            all: (...args: unknown[]) => {
-                if (isCcr) ccr += 1;
-                if (isBlocks) blocks += 1;
-                return stmt.all(...args);
-            },
+            run: (...args: unknown[]) => { record(); return stmt.run(...args); },
+            get: (...args: unknown[]) => { record(); return stmt.get(...args); },
+            all: (...args: unknown[]) => { record(); return stmt.all(...args); },
         };
     }) as typeof orig;
     return {
         ccr: () => ccr,
-        blocks: () => blocks,
-        reset: () => { ccr = 0; blocks = 0; },
+        blocks: () => blockStatements.length,
+        blockStatements: () => blockStatements,
+        reset: () => { ccr = 0; blockStatements.length = 0; },
         dispose: () => { db.prepare = orig; },
     };
 }
@@ -195,6 +190,13 @@ test("#5744: steady-state saves touch ccr_entries and blocks with a constant sta
         // The >= 1 floors prove the meter sees the write path at all.
         assert.ok(m.ccr() >= 1 && m.ccr() <= 2, `turn ${turn}: ccr_entries touched ${m.ccr()} times, want 1..2`);
         assert.ok(m.blocks() >= 1 && m.blocks() <= 3, `turn ${turn}: blocks touched ${m.blocks()} times, want 1..3`);
+        const blockReads = m.blockStatements().filter((sql) => /^\s*SELECT\b/i.test(sql));
+        assert.equal(blockReads.length, 1, "steady-state ingest reads stored blocks once");
+        assert.deepEqual(
+            blockReads[0].match(/\bsummary_bytes\b(?: IS NOT NULL AS has_summary_bytes\b)?/gi),
+            ["summary_bytes IS NOT NULL AS has_summary_bytes"],
+            "ingest projects only the presence of summary bytes",
+        );
         m.reset();
     }
 });
@@ -243,7 +245,7 @@ test("#5744: ccr add/change/delete lands exactly the incoming set with honest re
     assert.equal(leftover, undefined, "dropped key's blob was reclaimed");
 });
 
-test("#5744: a changed block releases its old summary blob and keeps refcounts honest", (t) => {
+test("#5744: changing a block releases its old summary and backfills a legacy NULL summary", (t) => {
     const dir = tmpdir("bili-5744c-blocks-");
     t.after(() => rmBestEffort(dir));
     const { shadow, store } = openPair(dir);
@@ -253,15 +255,154 @@ test("#5744: a changed block releases its old summary blob and keeps refcounts h
     shadow.record(mkLegacy(SID, 100, 0, null));
     const oldSummaryJson = JSON.stringify({ text: blockFixture(3).summary as string, count: 2 });
     const oldHash = sha256Hex(oldSummaryJson);
-    const db = (store as unknown as { db: { prepare(q: string): { get(...a: unknown[]): unknown } } }).db;
+    const db = (store as unknown as { db: { prepare(q: string): {
+        get(...args: unknown[]): unknown;
+        run(...args: unknown[]): { changes: number };
+    } } }).db;
     assert.notEqual(db.prepare("SELECT 1 FROM content WHERE hash = ?").get(oldHash), undefined, "baseline summary blob present");
+
+    const legacySummaryJson = JSON.stringify({ text: blockFixture(4).summary as string, count: 2 });
+    const legacyHash = sha256Hex(legacySummaryJson);
+    assert.equal(db.prepare("UPDATE blocks SET summary_bytes = NULL WHERE session_id = ? AND block_id = ?")
+        .run(SID, "blk4").changes, 1);
 
     shadow.record(mkLegacy(SID, 102, 0, 3));
 
     assert.equal(db.prepare("SELECT 1 FROM content WHERE hash = ?").get(oldHash), undefined, "replaced summary blob released to zero");
-    const bad = (store as unknown as { db: { prepare(q: string): { all(): Array<Record<string, unknown>> } } }).db
-        .prepare("SELECT COUNT(*) AS n FROM content WHERE refcount <= 0").all()[0];
-    assert.equal(bad.n as number, 0, "no zero-refcount content rows after the replacement");
+    const legacyBlock = db.prepare(
+        "SELECT CAST(b.summary_bytes AS TEXT) AS summary, b.summary_hash, c.refcount " +
+        "FROM blocks b JOIN content c ON c.hash = b.summary_hash WHERE b.session_id = ? AND b.block_id = ?",
+    ).get(SID, "blk4") as { summary: string | null; summary_hash: string; refcount: number };
+    assert.deepEqual({ ...legacyBlock }, { summary: legacySummaryJson, summary_hash: legacyHash, refcount: 1 },
+        "legacy summary is backfilled with the same CAS reference");
+    const bad = db.prepare("SELECT COUNT(*) AS n FROM content WHERE refcount <= 0").get() as { n: number };
+    assert.equal(bad.n, 0, "no zero-refcount content rows after the replacement");
+});
+
+test("re-stamping a block preserves both existing CAS owners without rewriting their bodies", (t) => {
+    const dir = tmpdir("bili-block-owners-");
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    t.after(() => { store.close(); rmBestEffort(dir); });
+    const db = Reflect.get(store, "db") as SqliteDatabase;
+    const save = (tier: CompressionBlock["tier"]) => {
+        const legacy = mkLegacy(SID, 100, 0, null);
+        legacy.state.blocks[0]!.tier = tier;
+        return store.ingestSession(planIngest(legacy), undefined, { completeLog: true });
+    };
+    assert.equal(save(1), true);
+    const readBlock = () => db.prepare("SELECT tier, summary_hash, one_hash, summary_bytes FROM blocks WHERE session_id = ? AND block_id = ?")
+        .get(SID, "blk0") as { tier: number; summary_hash: string; one_hash: string; summary_bytes: string };
+    const before = readBlock();
+    const readContent = () => db.prepare("SELECT hash, refcount, bytes FROM content WHERE hash IN (?, ?) ORDER BY hash")
+        .all(before.summary_hash, before.one_hash);
+    const originalContent = readContent();
+    assert.equal(originalContent.length, 2);
+    const prepare = db.prepare;
+    const writes: unknown[] = [];
+    db.prepare = (sql) => {
+        const statement = prepare(sql);
+        if (!/^\s*(?:UPDATE|DELETE FROM|INSERT INTO) content\b/i.test(sql)) return statement;
+        return {
+            run(...args) { writes.push(args[0]); return statement.run(...args); },
+            get(...args) { writes.push(args[0]); return statement.get(...args); },
+            all(...args) { writes.push(args[0]); return statement.all(...args); },
+        };
+    };
+    try {
+        assert.equal(save(2), true);
+        assert.deepEqual({ ...readBlock() }, { ...before, tier: 2 });
+        assert.deepEqual(readContent(), originalContent);
+        assert.ok(!writes.includes(before.summary_hash) && !writes.includes(before.one_hash));
+    } finally {
+        db.prepare = prepare;
+    }
+
+    const setRefcount = db.prepare("UPDATE content SET refcount = ? WHERE hash = ?");
+    for (const damaged of [0, -1, "bad"]) {
+        assert.equal(setRefcount.run(damaged, before.summary_hash).changes, 1);
+        const damagedContent = readContent();
+        assert.throws(() => save(3), /invalid CAS refcount/);
+        assert.equal(readBlock().tier, 2, "the failed block save rolls back");
+        assert.deepEqual(readContent(), damagedContent);
+    }
+    assert.equal(setRefcount.run(1, before.summary_hash).changes, 1);
+    assert.equal(save(3), true, "the same write can retry after the CAS row is repaired");
+    assert.deepEqual({ ...readBlock() }, { ...before, tier: 3 });
+    assert.deepEqual(readContent(), originalContent);
+});
+
+test("shared block CAS hashes retain one reference per owner", (t) => {
+    const dir = tmpdir("bili-block-shared-owners-");
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    t.after(() => { store.close(); rmBestEffort(dir); });
+    const db = Reflect.get(store, "db") as SqliteDatabase;
+    const ownSlot = mkLegacy("sess-shared-slot", 100, 0, null);
+    const ownViews = ownSlot.blockContents.get("blk0")!;
+    ownSlot.blockContents.set("blk0", { ...ownViews, one: ownViews.full });
+    assert.equal(store.ingestSession(planIngest(ownSlot), undefined, { completeLog: true }), true);
+    const own = db.prepare("SELECT summary_hash, one_hash FROM blocks WHERE session_id = ? AND block_id = ?")
+        .get("sess-shared-slot", "blk0") as { summary_hash: string; one_hash: string };
+    assert.equal(own.summary_hash, own.one_hash);
+    const refs = (hash: string) => (db.prepare("SELECT refcount FROM content WHERE hash = ?").get(hash) as { refcount: number } | undefined)?.refcount;
+    assert.equal(refs(own.summary_hash), 2, "the full and one slots each own the same CAS row");
+    ownSlot.state.blocks[0]!.tier = 2;
+    assert.equal(store.ingestSession(planIngest(ownSlot), undefined, { completeLog: true }), true);
+    assert.equal(refs(own.summary_hash), 2, "re-stamping both slots preserves both owners");
+    ownSlot.blockContents.set("blk0", { one: null, full: ownViews.full });
+    assert.equal(store.ingestSession(planIngest(ownSlot), undefined, { completeLog: true }), true);
+    assert.equal(refs(own.summary_hash), 1, "removing one slot keeps the other owner");
+    ownSlot.blockContents.set("blk0", { one: null, full: { text: "replaced slot", count: 2 } });
+    assert.equal(store.ingestSession(planIngest(ownSlot), undefined, { completeLog: true }), true);
+    assert.equal(refs(own.summary_hash), undefined, "removing the final owner releases the CAS row");
+
+    const crossBlock = mkLegacy("sess-shared-blocks", 100, 0, null);
+    const sharedView = { text: "cross-block shared body", count: 2 };
+    crossBlock.blockContents.set("blk0", { one: null, full: sharedView });
+    crossBlock.blockContents.set("blk1", { one: null, full: sharedView });
+    assert.equal(store.ingestSession(planIngest(crossBlock), undefined, { completeLog: true }), true);
+    const shared = db.prepare("SELECT summary_hash FROM blocks WHERE session_id = ? AND block_id IN (?, ?) ORDER BY block_id")
+        .all("sess-shared-blocks", "blk0", "blk1") as { summary_hash: string }[];
+    assert.equal(shared.length, 2);
+    assert.equal(shared[0]!.summary_hash, shared[1]!.summary_hash);
+    assert.equal(refs(shared[0]!.summary_hash), 2, "each block owns the shared summary row");
+    crossBlock.state.blocks[0]!.tier = 2;
+    assert.equal(store.ingestSession(planIngest(crossBlock), undefined, { completeLog: true }), true);
+    assert.equal(refs(shared[0]!.summary_hash), 2, "re-stamping one block preserves its shared owner's reference");
+    crossBlock.blockContents.set("blk0", { one: null, full: { text: "first replacement", count: 2 } });
+    assert.equal(store.ingestSession(planIngest(crossBlock), undefined, { completeLog: true }), true);
+    assert.equal(refs(shared[0]!.summary_hash), 1, "replacing one block keeps the remaining owner");
+    crossBlock.blockContents.set("blk1", { one: null, full: { text: "second replacement", count: 2 } });
+    assert.equal(store.ingestSession(planIngest(crossBlock), undefined, { completeLog: true }), true);
+    assert.equal(refs(shared[0]!.summary_hash), undefined, "replacing the last block releases the CAS row");
+});
+
+test("large block view plans keep their original bytes and detect in-place edits", () => {
+    const legacy = mkLegacy(SID, 12, 0, null);
+    const contents = legacy.blockContents.get("blk0")!;
+    const view = { text: "\\\"折叠 🧪 ".repeat(16_384), count: 2 };
+    const one = { text: "single line ".repeat(8192), count: 1 };
+    legacy.blockContents.set("blk0", { ...contents, full: view, one });
+    const original = JSON.stringify(view);
+    const originalOne = JSON.stringify(one);
+
+    const cold = planIngest(legacy).blocks[0]!;
+    const warm = planIngest(legacy).blocks[0]!;
+    view.text = `${view.text.slice(0, -1)}!`;
+    one.count = 3;
+    const updated = planIngest(legacy).blocks[0]!;
+
+    for (const block of [cold, warm]) {
+        assert.equal(block.summary, original);
+        assert.equal(block.summaryHash, sha256Hex(original));
+        assert.equal(block.one, originalOne);
+        assert.equal(block.oneHash, sha256Hex(originalOne));
+    }
+    assert.notEqual(updated.summaryHash, warm.summaryHash);
+    assert.notEqual(updated.oneHash, warm.oneHash);
+    assert.equal(updated.summary, JSON.stringify(view));
+    assert.equal(updated.one, JSON.stringify(one));
+    assert.equal(updated.summaryHash, sha256Hex(updated.summary));
+    assert.equal(updated.oneHash, sha256Hex(updated.one!));
 });
 
 test("#5744: forced full-path save converges to the exact state the diff path left behind", (t) => {

@@ -73,11 +73,16 @@ Fork needs NO id conversion: every key is `(session_id, rid)`, so a child's copi
 ## 4. One turn, step by step
 
 1. **Prepare** — the plugin turn arrives; lane arbitration picks the egress path; **`recordEgressTurn`** diffs the turn's outbound view against the previous one and **appends I/D/U rows to the flow immediately (at prepare, not save)** — in one transaction: in-transaction `nextSeqs` (density-safe, #7574), a concurrent-writer guard, then the same ops applied to the **materialized state rows** (I inserts with `pos` shift, U in-place, D physically deletes + shifts), and finally the invariant checks (state row count == live view length, 7773 §6).
-2. **Pin** — the pin channel validates the host's msgid envelope against the op-log live view (`snapPinLiveIds`, bounded serving read). Mismatch ⇒ degrade this turn (full signal, re-anchor next), never reject.
+2. **Pin** — the legacy msgid channel validates against the op-log live view (`snapPinLiveIds`, bounded serving read); a mismatch requests a full resend. The `x_bili_env` protocol instead requires a successful pin: a failed create returns `400 envelope_malformed`, and a failed append returns `400 envelope_reanchor`. It never silently substitutes content-derived ids.
 3. **Kernel** — the kernel input is **replayed from the flow** (server authority). Fold decisions land as flow ops (step 1 of the *next* turn) plus **block-table ops** (I/U for the summary block's lifecycle, with `one`/`full`).
 4. **Upstream** — reply relayed; pf headers stamped.
 5. **Save** — the session envelope save is **index-only** (frozen at bootstrap); the **block recorder** diffs `state.blocks` against `egress_block_state` and appends block I/U rows, each stamped with `flow_op_seq = flow.MAX(op_seq)`. No per-turn unified ingest (KDD #23).
 6. **Restart** — load replays flow → `egress_state` (materialized); `tsStamps`/token stats are **derived from the replay**, not persisted; kstate is the residual list only. If the state copy is damaged, the serving read **rebuilds it by full-history replay** and serves from the rebuilt copy (the flow is the authority); if the FLOW itself does not replay, `recoverEgressBase` does ONE full-history walk (`egressFlowWalkBack`): the newest healthy prefix truncates the tail and the session continues from there; no healthy point ⇒ hard fail loudly (7439-5).
+
+**Known cold-rebuild limit:** a string `generation` can persist as null and
+reload as `1`; an `expanded`-only change does not emit a U operation. Full
+restart preservation of block metadata, including refs, is not established.
+The egress and plugin envelope gates remain opt-in.
 
 ## 5. Why it is faster
 

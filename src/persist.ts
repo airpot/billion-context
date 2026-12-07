@@ -40,7 +40,7 @@ import { mergeState } from "./state-hydration.js";
 import { restampRefsToLedger, restampContentStore } from "acp-kernel";
 import { LazyBlockContents, isDroppedContentStore, isDroppedMetadata, lazyContentStore, lazyMetadata, peekSession, sessionWeight } from "./session.js";
 import type { Session, BlockContent, BlockView } from "./session.js";
-import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickCheckFailure, type StorageMode } from "./storage/shadow.js";
+import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickCheckFailure, type DeferReadback, type StorageMode } from "./storage/shadow.js";
 import { noteColdLoad } from "./attach-heartbeat.js";
 import { resolveBackendName } from "./storage/backend.js";
 import { toLegacyLike, type LegacySessionLike } from "./storage/ingest.js";
@@ -2209,10 +2209,18 @@ export class SessionStore {
         };
     }
 
-    private buildRecordForSave(session: Session, storageMode: "legacy" | "shadow" | "full" = effectiveFileStorageMode()): PersistedSession {
+    private buildRecordForSave(
+        session: Session,
+        storageMode: "legacy" | "shadow" | "full" = effectiveFileStorageMode(),
+        rawTail?: ReturnType<typeof rawTailForSave>,
+    ): PersistedSession {
+        // The synchronous SQLite ingest replaces the folded envelope tail
+        // with rawTail. Index-only callers can skip rendering the discarded view.
+        const skipFoldedSnapshot = rawTail !== undefined && this.shadow?.isAsyncBackend === false &&
+            session.decompositionLog === undefined && !this.egressProjectionFrozen(session);
         const bothDropped = isDroppedMetadata(session.metadata) &&
             session.blockContents instanceof LazyBlockContents && session.blockContents.isDropped;
-        if (!bothDropped) return buildRecord(session, storageMode);
+        if (!bothDropped) return buildRecord(session, storageMode, skipFoldedSnapshot);
         // Metadata and contents used to each rebuild a whole Session here. Share
         // one projection and envelope arbitration for this build, never a cache
         // that keeps another session alive after the synchronous build returns.
@@ -2220,7 +2228,7 @@ export class SessionStore {
         const fields = this.loadResidentFields(session.id, session.meta ?? {}, { metadata: true, blockContents: true });
         this.residentFieldsForBuild = { id: session.id, fields };
         try {
-            return buildRecord(session, storageMode);
+            return buildRecord(session, storageMode, skipFoldedSnapshot);
         } finally {
             this.residentFieldsForBuild = previous;
         }
@@ -3255,7 +3263,7 @@ export class SessionStore {
         }
     }
 
-    private guardedBuild(session: Session): () => PersistedSession {
+    private guardedBuild(session: Session, rowsOnly = false, deferReadback?: DeferReadback): () => PersistedSession {
         // #2671: capture the storage-mode stamp EAGERLY, at enqueue time —
         // the kernel write chain may invoke the builder on a later tick than
         // the caller (serialized chains, #2674), and the stamp must describe
@@ -3268,7 +3276,8 @@ export class SessionStore {
         // the JSON envelope, and the stamp must say legacy for that copy.
         const stamp = this.liveStorageStamp;
         return () => {
-            const record = this.buildRecordForSave(session, stamp);
+            const rawTail = rawTailForSave(session);
+            const record = this.buildRecordForSave(session, stamp, rowsOnly ? rawTail : undefined);
             const disk = this.staleDiskPayload(record);
             if (disk === null) {
                 // #3301: external-converter import payload rides exactly ONE
@@ -3291,12 +3300,9 @@ export class SessionStore {
                 // The raw rows stay interned from the saves that saw them;
                 // folded saves present the envelope render (no override),
                 // which the delta path already routes to the full ingest.
-                const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
                 if (!this.egressProjectionFrozen(session)) {
                     this.shadow?.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
-                        tail && tail.length > 0
-                            ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
-                            : undefined, session.contentStore ?? undefined);
+                        rawTail, session.contentStore ?? undefined, deferReadback);
                 }
                 this.noteOwnCommit(session.id, record);
                 return record;
@@ -3317,7 +3323,7 @@ export class SessionStore {
             // to the live session so serving converges on the same newest-wins
             // arbitration the write side just used.
             this.convergeToDisk(session, disk);
-            if (!this.egressProjectionFrozen(session)) this.shadow?.record(disk);
+            if (!this.egressProjectionFrozen(session)) this.shadow?.record(disk, undefined, undefined, deferReadback);
             // Rewrite the disk's own payload: content-identical no-op that
             // preserves the newer state while satisfying the write chain.
             this.noteOwnCommit(session.id, disk);
@@ -3462,12 +3468,12 @@ export class SessionStore {
      *  row ingest moves ahead of it. Mirrors the debounced path's ingest legs
      *  (stale-disk guard + rawTail + live CCR + noteOwnCommit), minus the
      *  envelope write and its landing stamp. */
-    ingestRowsNow(session: Session): void {
+    ingestRowsNow(session: Session, deferReadback?: DeferReadback): void {
         if (!this.shadow) return; // legacy-only (no unified index) — nothing to back
         if (this.egressProjectionFrozen(session)) return; // #7474 P2: op log is the authority
         try {
-            const stamp = this.liveStorageStamp;
-            const record = this.buildRecordForSave(session, stamp);
+            const rawTail = rawTailForSave(session);
+            const record = this.buildRecordForSave(session, this.liveStorageStamp, rawTail);
             const disk = this.staleDiskPayload(record);
             if (disk !== null) {
                 // #2401/#405: disk is strictly newer — converge + ingest the disk view
@@ -3485,18 +3491,15 @@ export class SessionStore {
                     );
                 }
                 this.convergeToDisk(session, disk);
-                this.shadow.record(disk);
+                this.shadow.record(disk, undefined, undefined, deferReadback);
                 this.noteOwnCommit(session.id, disk);
                 this.armDurabilitySkip(session, disk); // #6780 P0: the disk view is what is durable now
                 return;
             }
             const payload = session.decompositionLog;
             if (payload !== undefined) session.decompositionLog = undefined;
-            const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
             this.shadow.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
-                tail && tail.length > 0
-                    ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
-                    : undefined, session.contentStore ?? undefined);
+                rawTail, session.contentStore ?? undefined, deferReadback);
             this.noteOwnCommit(session.id, record);
             this.armDurabilitySkip(session, record); // #6780 P0: arm the same-tick dedup for prepare's markDirty
         } catch (err) {
@@ -3585,7 +3588,7 @@ export class SessionStore {
                 try {
                     const recMeta = durabilitySkip && armed
                         ? armed.metadata
-                        : this.guardedBuild(session)().metadata ?? {};
+                        : this.guardedBuild(session, true)().metadata ?? {};
                     this.maybeCutForkBase(session);
                     this.noteMetaFp(session.id, recMeta); // #5506: index-only build landed
                     // #4788 D2: the index-only build landed synchronously —
@@ -3831,7 +3834,7 @@ export class SessionStore {
      *  writerOff branch below is fully synchronous (no await between the
      *  check and the build), so concurrent callers there cannot interleave
      *  either. Do NOT regress this by eager-snapshotting the record here. */
-    async writeNow(session: Session): Promise<void> {
+    async writeNow(session: Session, deferReadback?: DeferReadback): Promise<void> {
         this.consumePendingLedgerAlign(session); // #5608-D: before any serialization
         if (!this.saveContentStore(session)) {
             // #6793-review: see scheduleSave — the arm is useless without a
@@ -3846,7 +3849,7 @@ export class SessionStore {
             // sync build subsumes it; later mutations re-arm on their own.
             this.writerOffPending.delete(session.id);
             const proofRevision = session.revisionEpoch; // #4788 D2: capture BEFORE the sync build
-            const rec = this.guardedBuild(session)();
+            const rec = this.guardedBuild(session, true, deferReadback)();
             this.maybeCutForkBase(session);
             this.noteMetaFp(session.id, rec.metadata ?? {}); // #5506: index-only build landed
             if (!this.egressProjectionFrozen(session)) {
@@ -3876,7 +3879,7 @@ export class SessionStore {
         this.saveWritesInFlight.add(session.id);
         const rec: { v: PersistedSession | null } = { v: null };
         try {
-            await this.withPreoomSnapshot(session.id, session.meta, () => this.store.writeNow(session.id, () => { const r = this.guardedBuild(session)(); rec.v = r; return r; }));
+            await this.withPreoomSnapshot(session.id, session.meta, () => this.store.writeNow(session.id, () => { const r = this.guardedBuild(session, false, deferReadback)(); rec.v = r; return r; }));
         } catch (err) {
             this.saveWritesInFlight.delete(session.id);
             throw err;
@@ -3913,10 +3916,11 @@ export class SessionStore {
      *  distinguish "already saved" from "new state since").
      *  @returns { ok: write landed, epoch: revisionEpoch captured BEFORE the
      *  write (compare against session.revisionEpoch afterwards). */
-    async flushSessionNow(session: Session): Promise<{ ok: boolean; epoch: number | undefined }> {
+    async flushSessionNow(session: Session, cooperateReadback = false): Promise<{ ok: boolean; epoch: number | undefined }> {
         const epoch = session.revisionEpoch;
+        let readback: (() => Promise<void>) | undefined;
         try {
-            await this.writeNow(session);
+            await this.writeNow(session, cooperateReadback ? (run) => { readback = run; } : undefined);
         } catch (err) {
             this.log("warn", `[persist] ${session.id}: in-request snapshot flush failed (round stays on the legacy egress path): ${String(err).slice(0, 200)}`);
             return { ok: false, epoch };
@@ -3936,16 +3940,18 @@ export class SessionStore {
             this.writerOffPending.delete(session.id);
             this.runIdleSpillIfIdle(session.id);
         }
+        // The save and its bookkeeping are settled before any readback yields.
+        if (readback) await readback();
         return { ok: true, epoch };
     }
 
     /** #5874 P2-final: lane-facing wrapper — a missing or PARTIAL store (test
      *  stubs that answer only the accessors under test) degrades to "not
      *  flushed" instead of throwing into the lane's kernel-fail catch. */
-    static async flushOrSkip(session: Session): Promise<{ ok: boolean; epoch: number | undefined }> {
+    static async flushOrSkip(session: Session, cooperateReadback = false): Promise<{ ok: boolean; epoch: number | undefined }> {
         const st = getStore();
         if (!st || typeof st.flushSessionNow !== "function") return { ok: false, epoch: session.revisionEpoch };
-        return st.flushSessionNow(session);
+        return st.flushSessionNow(session, cooperateReadback);
     }
 
     /** #3050 R3 ②a: once a save has captured the raw tail (envelope + the
@@ -4168,7 +4174,7 @@ export class SessionStore {
             const proofRevision = session.revisionEpoch; // #4788 D2: capture BEFORE the sync build
             let rec: PersistedSession | null = null;
             try {
-                rec = this.guardedBuild(session)();
+                rec = this.guardedBuild(session, true)();
             } catch (err) {
                 // Same never-throw flush contract as the kernel-store branch
                 // below: evictOldest (src/session.ts) calls this without an
@@ -4403,8 +4409,15 @@ export function effectiveFileStorageMode(): "legacy" | "shadow" | "full" {
     return keyEnv !== undefined && keyEnv !== "" ? "legacy" : mode;
 }
 
-function buildRecord(session: Session, storageMode: "legacy" | "shadow" | "full" = effectiveFileStorageMode()): PersistedSession {
-    const snapshot = boundedFoldedSnapshot(session);
+function rawTailForSave(session: Session) {
+    const tail = session.lastMessagesFolded !== true ? session.lastMessages : undefined;
+    return tail && tail.length > 0
+        ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
+        : undefined;
+}
+
+function buildRecord(session: Session, storageMode: "legacy" | "shadow" | "full" = effectiveFileStorageMode(), skipFoldedSnapshot = false): PersistedSession {
+    const snapshot = skipFoldedSnapshot ? undefined : boundedFoldedSnapshot(session);
     const observation = currentContextObservation(session);
     if (session.pluginSnapshot && session.contentStore) {
         const previous = session.metadata.publicSnapshotStoredRefs;

@@ -33,6 +33,10 @@ process.env.XDG_DATA_HOME = path.join(root, "data");
 process.env.XDG_STATE_HOME = path.join(root, "state");
 process.env.XDG_CACHE_HOME = path.join(root, "cache");
 process.env.XDG_CONFIG_HOME = path.join(root, "config");
+// ZCode resolves these independently of XDG. Drop the absolute provider
+// override and give default lookup a temp root so route tests cannot edit it.
+delete process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE;
+process.env.ZCODE_DATA_BASE_DIR = path.join(root, "zcode");
 // Materialize every advertised dir (#5121 CI red): an explicit BILI_SESSIONS_DIR
 // pointing at a MISSING dir is not the pristine default layout — #2180/#1937
 // deliberately keep that loud (walkSessionFiles top-level ENOENT propagates,

@@ -331,13 +331,7 @@ export function tryAnswerEarlyHold(o: {
     credHeaders: Record<string, string>;
     protocol: WireProtocol | null;
     bodyBytes: number;
-    /** The request model — or a lazy supplier for it. The supplier form exists
-     *  because the only model source that is not a header read is a full-document
-     *  body scan: callers that pass a supplier pay that O(body) walk ONLY when
-     *  this function actually consults the model (i.e. the body cleared the
-     *  threshold and the wire is known). A sub-threshold or unknown-wire request
-     *  bails out above and never touches the payload (#5898 review: the eager
-     *  scan taxed every proxied POST with a result it could not use). */
+    /** A full-document scan is needed only for a blocked model-scoped hold. */
     requestModel?: string | (() => string | undefined);
     res: http.ServerResponse;
     streamErrorShape?: "protocol" | "completion";
@@ -347,14 +341,34 @@ export function tryAnswerEarlyHold(o: {
 }): boolean {
     if (o.method === "GET" || o.method === "HEAD") return false;
     if (o.protocol === null || o.bodyBytes < EARLY_HOLD_GATE_MIN_BYTES) return false;
-    const requestModel = typeof o.requestModel === "function" ? o.requestModel() : o.requestModel;
-    const reject = upstreamThrottlePeekReject(o.upstreamUrl, o.credHeaders, o.now ?? Date.now(), requestModel);
+    const reject = upstreamThrottlePeekReject(o.upstreamUrl, o.credHeaders, o.now ?? Date.now(), o.requestModel);
     if (reject === undefined) return false;
     answerLocalThrottleReject(o.res, reject, o.protocol, o.streamErrorShape, o.log, "pre-ingest");
     return true;
 }
 
 export function forward(...args: Parameters<typeof forwardCaptured>): Promise<void> {
+    const body = args[3];
+    if (body.includes("x_bili_") || body.includes("\\u")) {
+        let parsed: unknown;
+        try { parsed = JSON.parse(body.toString()); } catch { /* Non-JSON body. */ }
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+            const payload = parsed as Record<string, unknown>;
+            if (Object.prototype.hasOwnProperty.call(payload, "x_bili_env")) {
+                args[15]?.();
+                const res = args[1];
+                if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+                    res.writeHead(400, { "content-type": "application/json", "x-bili-env-fault": "envelope_malformed" });
+                    res.end(JSON.stringify({ error: { type: "invalid_request_error", message: "Envelope cannot be forwarded on this request path" } }));
+                }
+                return Promise.resolve();
+            }
+            if (Object.prototype.hasOwnProperty.call(payload, "x_bili_system")) {
+                delete payload.x_bili_system;
+                args[3] = Buffer.from(JSON.stringify(payload));
+            }
+        }
+    }
     return withCacheCapture(args[4]?.session, () => forwardCaptured(...args));
 }
 
@@ -905,7 +919,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // forwarded request — inc_headers = client→bili as received, out_headers
     // = bili→upstream actually forwarded (the `headers` about to be sent),
     // resp_headers + status filled in when the upstream reply arrives. `ids`
-    // is a SEPARATE plane: body x-bili-msg-ids is a BODY field (count only —
+    // is a SEPARATE plane: body biliMsgIds is a BODY field (count only —
     // it is stripped before forwarding), x-bili-pf-tail-ids / x-bili-branch-
     // ids are HEADERS, x_bili_env (discussions/7978) is a BODY field stripped
     // in prepare so it arrives via Prepared.envDebug (cmd/anchorId/entry
@@ -920,10 +934,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             const incHdrs = maskHeadersForLog(req.headers as Record<string, string>);
             const outHdrs = maskHeadersForLog(headers);
             const idsObj: Record<string, unknown> = {};
-            const bodyStr = typeof wireBody === "string" ? wireBody : "";
-            const m = bodyStr.match(/"x-bili-msg-ids"\s*:\s*\[([^\]]*)\]/);
-            if (m) idsObj["body.x-bili-msg-ids"] = m[1].split(",").filter((s) => s.trim() !== "").length;
-            else if (bodyStr.includes("\"x-bili-msg-ids\"")) idsObj["body.x-bili-msg-ids"] = "present-unparsed";
+            if (prepared?.inboundBodyMsgIdsCount !== undefined) idsObj["body.biliMsgIds"] = prepared.inboundBodyMsgIdsCount;
             const tail = req.headers["x-bili-pf-tail-ids"];
             if (typeof tail === "string" && tail.length > 0) idsObj["hdr.x-bili-pf-tail-ids"] = decodeURIComponent(tail);
             const branch = req.headers["x-bili-branch-ids"];

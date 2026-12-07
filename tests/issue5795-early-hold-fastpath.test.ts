@@ -236,6 +236,29 @@ test("#5795: tryAnswerEarlyHold pass-through rows (no refusal, response untouche
     });
 });
 
+test("large requests read their model only for a blocked model-scoped hold on the same account", () => {
+    withKnobs(KNOWN_KNOBS, () => {
+        _resetUpstreamThrottleForTest();
+        let scans = 0;
+        const requestModel = () => { scans++; return "held-model"; };
+        const call = (upstreamUrl: string, now: number) => tryAnswerEarlyHold({
+            ...earlyHoldBase([]), upstreamUrl, method: "POST", bodyBytes: EARLY_HOLD_GATE_MIN_BYTES,
+            requestModel, now, res: makeFakeRes(),
+        });
+        assert.equal(call(URL_A, T0), false);
+        noteUpstreamThrottle429(URL_A, H_EMPTY, null, T0, "held-model");
+        assert.equal(call("https://other.example/v1/chat/completions", T0 + 1), false);
+        assert.equal(call(URL_A, T0 + 60_000), false);
+        assert.equal(scans, 0);
+        assert.equal(call(URL_A, T0 + 1), true);
+        assert.equal(scans, 1);
+        _resetUpstreamThrottleForTest();
+        noteUpstreamThrottle429(URL_A, H_EMPTY, null, T0);
+        assert.equal(call(URL_A, T0 + 1), true, "an account-wide hold needs no model");
+        assert.equal(scans, 1);
+    });
+});
+
 test("#5795: tryAnswerEarlyHold answers a held send with the exact local 429 shape", () => {
     withKnobs(KNOWN_KNOBS, () => {
         _resetUpstreamThrottleForTest();
@@ -476,8 +499,9 @@ test("#5898 review: the early-hold requestModel supplier is lazy — sub-thresho
         assert.equal(tryAnswerEarlyHold({ ...earlyHoldBase(logs), method: "POST", protocol: null, bodyBytes: big, requestModel: supplier, res: pnull }), false);
         assert.equal(scans, 0, "unknown wire never scans");
 
-        // At threshold with a hold active: the model IS needed — the supplier
-        // runs exactly once and the local 429 lands.
+        // A model-scoped hold needs the model before the local 429 can land.
+        _resetUpstreamThrottleForTest();
+        noteUpstreamThrottle429(URL_A, H_EMPTY, null, T0, "model-x");
         const held = makeFakeRes();
         assert.equal(tryAnswerEarlyHold({ ...earlyHoldBase(logs), method: "POST", bodyBytes: big, requestModel: supplier, now: T0 + 100, res: held }), true);
         assert.equal(scans, 1, "consulted exactly once when actually used");

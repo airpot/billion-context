@@ -142,6 +142,11 @@ export function sha256Hex(bytes: string | Buffer): string {
     return createHash("sha256").update(bytes).digest("hex");
 }
 
+function decodeContentBytes(bytes: Uint8Array | string): string {
+    if (typeof bytes === "string") return bytes;
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
+}
+
 export interface SessionRow {
     sessionId: string;
     parentSessionId?: string | null;
@@ -624,6 +629,11 @@ function dbFileIsAlreadyWal(dbPath: string): boolean {
     }
 }
 
+export interface ReadbackVersion {
+    dataVersion: number;
+    totalChanges: number;
+}
+
 export class UnifiedStore {
     readonly engine: SqliteEngineName;
     /** Where the engine came from (#2833): builtin / host / self-downloaded — logged at enable so field diagnosis can tell which acquisition path a lane ran on. */
@@ -1031,6 +1041,36 @@ export class UnifiedStore {
         if (this.sawForeignWriter) return;
         this.sawForeignWriter = true;
         loggerLog("info", `[storage] live foreign writer pid ${pid} observed in this lifetime — the ${this.dbPath} verdict cache will not be refreshed by this process; the next boot re-scans fresh (#7156)`);
+    }
+
+    /** SQLite reports this connection's writes and its view of peer commits
+     *  separately. A version must be captured before the ingest commits. */
+    private readbackVersion(): ReadbackVersion {
+        return this.db.prepare(
+            "SELECT data_version AS dataVersion, total_changes() AS totalChanges FROM pragma_data_version",
+        ).get() as ReadbackVersion;
+    }
+
+    /** Publish a deferred sample only while the verified write is current.
+     *  Its repair and version check share a transaction. A competing writer
+     *  can defer this optional sample without imposing the normal busy wait. */
+    acceptReadback(sessionId: string, version: ReadbackVersion, matches: boolean): boolean {
+        if (!this.db.open) return false;
+        const { timeout } = this.db.prepare("PRAGMA busy_timeout").get() as { timeout: number };
+        this.db.exec("PRAGMA busy_timeout = 0");
+        try {
+            return this.db.transaction(() => {
+                const current = this.readbackVersion();
+                if (current.dataVersion !== version.dataVersion || current.totalChanges !== version.totalChanges) return false;
+                if (!matches) this.clearIngestWatermark(sessionId);
+                return true;
+            });
+        } catch (err) {
+            if (/SQLITE_BUSY|database is locked/i.test(String(err))) return false;
+            throw err;
+        } finally {
+            this.db.exec(`PRAGMA busy_timeout = ${timeout}`);
+        }
     }
 
     /** Keep paged reads on one generation without taking the writer lock. */
@@ -1603,7 +1643,7 @@ export class UnifiedStore {
     ingestSession(
         input: IngestSessionInput,
         delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
-        opts?: { completeLog?: boolean; envelopeImport?: boolean },
+        opts?: { completeLog?: boolean; envelopeImport?: boolean; readback?: { version?: ReadbackVersion } },
         reanchor?: { trustedTailSeqs: number[] },
     ): boolean {
         const s = input.session;
@@ -1625,6 +1665,7 @@ export class UnifiedStore {
             // non-armed sessions have no egress op log either).
             return this.ingestCoreSessionOnly(s, input, opts);
         }
+        let verifiedWrite: ReadbackVersion | undefined;
         const runIngest = (): boolean => this.db.transaction((): boolean => {
             let messages: MessageRow[];
             let watermark: number | null;
@@ -1931,13 +1972,29 @@ export class UnifiedStore {
             // #4313: one wall-clock sample per save batch — rows without a
             //  per-message first-sight stamp all carry the same second.
             const batchTs = Date.now();
+            // The full path has already remapped and repaired the message rows.
+            // An exact repeat with a live CAS entry needs no refcount round trip.
+            type StoredMessage = { seq: number; msg_id: string; identity: string; content_hash: string };
+            const storedMessages = new Map<number, StoredMessage>();
+            if (!delta && !reanchor && messages.length > 0) {
+                const rows = this.db.prepare(
+                    "SELECT m.seq, m.msg_id, m.identity, m.content_hash FROM messages m " +
+                        "JOIN content c ON c.hash = m.content_hash AND typeof(c.refcount) = 'integer' AND c.refcount > 0 " +
+                        "WHERE m.session_id = ? AND m.retired_at IS NULL",
+                ).all(s.sessionId) as StoredMessage[];
+                for (const row of rows) storedMessages.set(row.seq, row);
+            }
             for (const m of messages) {
+                const identity = m.identity ?? identityOfStoredContent(m.content);
+                const stored = storedMessages.get(m.seq);
+                if (!m.media?.length && stored && stored.msg_id === m.msgId && stored.identity === identity &&
+                    stored.content_hash === (m.contentHash ?? sha256Hex(m.content))) continue;
                 const hash = this.putContent(m.content, m.contentHash);
                 const res = this.db
                     .prepare(
                         "INSERT OR IGNORE INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     )
-                    .run(s.sessionId, m.seq, m.msgId, m.ref, m.refNum, m.role, m.kind, hash, m.identity ?? identityOfStoredContent(m.content), typeof m.ts === "number" ? m.ts : batchTs);
+                    .run(s.sessionId, m.seq, m.msgId, m.ref, m.refNum, m.role, m.kind, hash, identity, typeof m.ts === "number" ? m.ts : batchTs);
                 if (res.changes === 0) {
                     // Idempotent re-receipt: the CAS row is still referenced
                     // by the existing message row — undo our refcount bump.
@@ -1984,14 +2041,14 @@ export class UnifiedStore {
                 start_ref: number | null; end_ref: number | null; tier: number;
                 summary_hash: string; one_hash: string | null; supersedes_block_id: string | null;
                 active: number; created_at: number; covered_hash: string; payload_json: string;
-                summary_bytes: Buffer | null; start_msgid: string | null; end_msgid: string | null;
+                has_summary_bytes: 0 | 1; start_msgid: string | null; end_msgid: string | null;
             };
             const storedBlocks = new Map<string, StoredBlockRow>();
             for (const row of this.db
                 .prepare(
                     "SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, " +
                     "summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json, " +
-                    "summary_bytes, start_msgid, end_msgid " +
+                    "summary_bytes IS NOT NULL AS has_summary_bytes, start_msgid, end_msgid " +
                     "FROM blocks WHERE session_id = ?",
                 )
                 .all(s.sessionId) as StoredBlockRow[]) {
@@ -2215,6 +2272,20 @@ export class UnifiedStore {
                 return hi < 0 ? [-1, -1] : [lo, hi];
             };
             const blockCoords = new Map<string, { startSeq: number; endSeq: number; startMsgid: string | null; endMsgid: string | null }>();
+            let reusableBlockContent: ReturnType<SqliteDatabase["prepare"]> | undefined;
+            const canRetainBlockContent = (hash: string): boolean => {
+                if (hash === "") return false;
+                const probe = reusableBlockContent ??= this.db.prepare(
+                    "SELECT refcount, typeof(refcount) AS refcountType FROM content WHERE hash = ?",
+                );
+                const row = probe.get(hash) as { refcount: unknown; refcountType: string } | undefined;
+                if (!row) return false;
+                if (row.refcountType !== "integer" || typeof row.refcount !== "number" ||
+                    !Number.isSafeInteger(row.refcount) || row.refcount <= 0 || row.refcount >= Number.MAX_SAFE_INTEGER) {
+                    throw new Error(`[storage] invalid CAS refcount for block content ${hash}`);
+                }
+                return true;
+            };
             for (const b of input.blocks) {
                 if (skipIncomingBlocks) continue;
                 const unchangedRow = blocksUnchanged ? storedBlocks.get(b.blockId) : undefined;
@@ -2262,7 +2333,7 @@ export class UnifiedStore {
                 // UNCHANGED coverage carries its stored values forward (no
                 // view read, no rewrite); anything else is (re-)computed.
                 const selfContainedStale = ex !== undefined && ex.payload_json === b.payloadJson
-                    && ex.summary_bytes !== null && ex.start_msgid !== null && ex.end_msgid !== null;
+                    && ex.has_summary_bytes === 1 && ex.start_msgid !== null && ex.end_msgid !== null;
                 let bStartMsgid: string | null;
                 let bEndMsgid: string | null;
                 if (selfContainedStale) {
@@ -2294,25 +2365,24 @@ export class UnifiedStore {
                     // summary_hash is the content address of these bytes (putContent
                     // hashes them), so a matching hash already proves equality — decoding
                     // 118 MB of stored summary text per save was the block phase's cost.
-                    ex.summary_bytes !== null &&
+                    ex.has_summary_bytes === 1 &&
                     (ex.start_msgid ?? null) === bStartMsgid &&
                     (ex.end_msgid ?? null) === bEndMsgid) {
                     continue;
                 }
                 const incomingSummaryBytes = b.summaryBytes ?? b.summary;
-                const summaryHash = this.putContent(b.summary, b.summaryHash);
-                const oneHash = b.one === null ? null : this.putContent(b.one, b.oneHash ?? undefined);
-                // Re-ingest of the same block id replaces the row (dry-run
-                // idempotence). Refcount math must distinguish identical
-                // re-ingest (bump then undo) from a true replacement (release
-                // the old hash, keep the new bump) — otherwise identical
-                // re-ingest drives the surviving refcount to zero.
-                // #4242: redirect the row BEFORE the undo/release so a
-                // released-to-zero old hash is no longer FK-referenced by
-                // this blocks row when the content DELETE fires. The
-                // identical-re-ingest undo (same hash) is a pure -1
-                // against the +1 bump and cannot reach zero while the row
-                // itself holds the reference.
+                // The block can change its coverage or metadata while keeping
+                // its CAS owners. An increment followed by a decrement would
+                // rewrite the same large content row twice. Check the live
+                // refcount in this transaction so damaged rows still follow
+                // the existing put/release path.
+                const retainSummary = ex !== undefined && ex.summary_hash === b.summaryHash && canRetainBlockContent(b.summaryHash);
+                const retainOne = ex !== undefined && b.one !== null && b.oneHash !== null &&
+                    ex.one_hash === b.oneHash && canRetainBlockContent(b.oneHash);
+                const summaryHash = retainSummary ? b.summaryHash : this.putContent(b.summary, b.summaryHash);
+                const oneHash = b.one === null ? null : retainOne ? b.oneHash : this.putContent(b.one, b.oneHash ?? undefined);
+                // #4242: redirect the row before releasing the old owner so
+                // a delete-on-zero does not violate the block's foreign key.
                 // Re-saves bind the TRANSCRIPT-resolved bounds, never the
                 // plan-local b.startSeq/endSeq: those are positions in THIS
                 // plan's log, and once a covered id's old generation is
@@ -2341,12 +2411,8 @@ export class UnifiedStore {
                     bEndMsgid,
                 );
                 if (ex) {
-                    if (ex.summary_hash === summaryHash) this.releaseContent(summaryHash);
-                    else this.releaseContent(ex.summary_hash);
-                    if (ex.one_hash !== null) {
-                        if (ex.one_hash === oneHash && oneHash !== null) this.releaseContent(oneHash);
-                        else this.releaseContent(ex.one_hash);
-                    }
+                    if (!retainSummary) this.releaseContent(ex.summary_hash);
+                    if (!retainOne) this.releaseContent(ex.one_hash);
                 }
             }
 
@@ -2361,9 +2427,15 @@ export class UnifiedStore {
             // reaped U (D6), not a DELETE + orphan_blocks copy.
             if (!skipIncomingBlocks && !blocksUnchanged) {
                 if (egressOn) {
+                    // Birth coordinates belong to the stored live block, even
+                    // when its covered flow rows have since been retired.
+                    const prevBlocks = this.egressBlockView(s.sessionId);
                     const currentBlocks = new Map<string, EgressBlockSnapshot>();
                     for (const b of input.blocks) {
-                        const coords = blockCoords.get(b.blockId);
+                        const carried = prevBlocks.get(b.blockId);
+                        const coords = carried !== undefined && !carried.reaped
+                            ? { startMsgid: carried.startMsgid, startSeq: carried.startSeq, endMsgid: carried.endMsgid, endSeq: carried.endSeq }
+                            : blockCoords.get(b.blockId);
                         if (!coords) continue;
                         currentBlocks.set(b.blockId, {
                             tier: b.tier,
@@ -2378,7 +2450,6 @@ export class UnifiedStore {
                             full: b.summary,
                         });
                     }
-                    const prevBlocks = this.egressBlockView(s.sessionId);
                     const blockOps = diffBlockSet(prevBlocks, currentBlocks);
                     if (blockOps.length > 0) {
                         const kstateResidual = serializeKstateResidualFromKstateJson(s.kstateJson);
@@ -2554,11 +2625,16 @@ export class UnifiedStore {
                     .prepare("INSERT INTO ccr_entries (session_id, ord, ccr_key, content_hash, orig_hash) VALUES (?, ?, ?, ?, ?)")
                     .run(s.sessionId, e.ord, e.key, hash, orig);
             }
+            if (opts?.readback) {
+                const mode = this.db.prepare("PRAGMA main.journal_mode").get() as { journal_mode: string };
+                if (mode.journal_mode === "wal") verifiedWrite = this.readbackVersion();
+            }
             return true;
         });
         let ok = false;
         try {
             ok = runIngest();
+            if (ok && opts?.readback) opts.readback.version = verifiedWrite;
         } finally {
             // A throw rolls the transaction back but skips the explicit
             // `ok === false` cleanup, leaving the cache holding values the
@@ -4994,21 +5070,31 @@ export class UnifiedStore {
         return row?.orphans_json ?? null;
     }
 
+    /** Page and rank narrow keys before reading the bodies. Sorting BLOBs in
+     *  SQLite copies multi-MiB originals through the temporary B-tree. */
+    private readBlockRows(sessionId: string, columns: string, opts?: { limit: number; offset?: number }): Record<string, unknown>[] {
+        const rows = this.db.prepare(`WITH page AS MATERIALIZED (
+                SELECT block_id, ROW_NUMBER() OVER (ORDER BY ord, block_id) AS page_ord
+                FROM blocks WHERE session_id = ? ORDER BY ord, block_id${opts ? " LIMIT ? OFFSET ?" : ""}
+            )
+            SELECT p.page_ord, b.block_id, b.one_hash, ${columns}
+                   COALESCE(b.summary_bytes, s.bytes) AS summary_bytes, o.bytes AS one_bytes
+            FROM page p
+            JOIN blocks b ON b.session_id = ? AND b.block_id = p.block_id
+            LEFT JOIN content s ON s.hash = b.summary_hash
+            LEFT JOIN content o ON o.hash = b.one_hash`)
+            .all(sessionId, ...(opts ? [opts.limit, opts.offset ?? 0] : []), sessionId) as (Record<string, unknown> & { page_ord: number })[];
+        return rows.sort((a, b) => a.page_ord - b.page_ord);
+    }
+
     /** #4739: one bounded page of block-content CAS bytes for batched view
      *  decoding (storage-bounded-load / issue4739-storage-read-snapshot pin
      *  this shape). */
     getBlockContents(sessionId: string, opts: { limit: number; offset?: number }): Pick<BlockRow, "blockId" | "summary" | "one">[] {
-        const rows = this.db.prepare(`SELECT b.block_id, b.one_hash, COALESCE(b.summary_bytes, s.bytes) AS summary_bytes, o.bytes AS one_bytes
-            FROM (SELECT block_id, ord, summary_hash, one_hash, summary_bytes FROM blocks
-                WHERE session_id = ? ORDER BY ord, block_id LIMIT ? OFFSET ?) b
-            LEFT JOIN content s ON s.hash = b.summary_hash
-            LEFT JOIN content o ON o.hash = b.one_hash
-            ORDER BY b.ord, b.block_id`)
-            .all(sessionId, opts.limit, opts.offset ?? 0) as { block_id: string; one_hash: string | null; summary_bytes: Buffer | null; one_bytes: Buffer | null }[];
-        return rows.map((row) => ({
-            blockId: row.block_id,
-            summary: row.summary_bytes === null ? "" : Buffer.from(row.summary_bytes).toString("utf8"),
-            one: row.one_hash && row.one_bytes !== null ? Buffer.from(row.one_bytes).toString("utf8") : null,
+        return this.readBlockRows(sessionId, "", opts).map((row) => ({
+            blockId: row.block_id as string,
+            summary: row.summary_bytes === null ? "" : decodeContentBytes(row.summary_bytes as Uint8Array | string),
+            one: row.one_hash && row.one_bytes !== null ? decodeContentBytes(row.one_bytes as Uint8Array | string) : null,
         }));
     }
     getSessionRow(sessionId: string): SessionRow | null {
@@ -5318,7 +5404,7 @@ export class UnifiedStore {
             const byHash = new Map(contents.map((row) => [row.hash, row.bytes]));
             for (const row of chunk) {
                 const bytes = byHash.get(row.content_hash as string);
-                yield [row, bytes === undefined ? "" : Buffer.from(bytes).toString("utf8")];
+                yield [row, bytes === undefined ? "" : decodeContentBytes(bytes)];
             }
         }
     }
@@ -5403,19 +5489,9 @@ export class UnifiedStore {
 
     getBlocks(sessionId: string, opts?: { limit: number; offset?: number }): (BlockRow & { summaryHash: string; oneHash: string | null })[] {
         if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
-        const rows = this.db
-            .prepare(
-                `SELECT b.block_id, b.ord, b.start_seq, b.end_seq, b.start_ref, b.end_ref, b.tier, b.summary_hash, b.one_hash,
-                        b.supersedes_block_id, b.active, b.created_at, b.covered_hash, b.payload_json,
-                        COALESCE(b.summary_bytes, s.bytes) AS summary_bytes, o.bytes AS one_bytes
-                 FROM (SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash,
-                              supersedes_block_id, active, created_at, covered_hash, payload_json, summary_bytes
-                       FROM blocks WHERE session_id = ? ORDER BY ord, block_id${opts ? " LIMIT ? OFFSET ?" : ""}) b
-                 LEFT JOIN content s ON s.hash = b.summary_hash
-                 LEFT JOIN content o ON o.hash = b.one_hash
-                 ORDER BY b.ord, b.block_id`,
-            )
-            .all(sessionId, ...(opts ? [opts.limit, opts.offset ?? 0] : [])) as Record<string, unknown>[];
+        const rows = this.readBlockRows(sessionId,
+            `b.ord, b.start_seq, b.end_seq, b.start_ref, b.end_ref, b.tier, b.summary_hash,
+             b.supersedes_block_id, b.active, b.created_at, b.covered_hash, b.payload_json,`, opts);
         return rows.map((r) => ({
             blockId: r.block_id as string,
             ord: r.ord as number,
@@ -5426,8 +5502,8 @@ export class UnifiedStore {
             tier: r.tier as number,
             summaryHash: r.summary_hash as string,
             oneHash: (r.one_hash as string | null) ?? null,
-            summary: r.summary_bytes === null ? "" : Buffer.from(r.summary_bytes as Buffer).toString("utf8"),
-            one: r.one_hash && r.one_bytes !== null ? Buffer.from(r.one_bytes as Buffer).toString("utf8") : null,
+            summary: r.summary_bytes === null ? "" : decodeContentBytes(r.summary_bytes as Uint8Array | string),
+            one: r.one_hash && r.one_bytes !== null ? decodeContentBytes(r.one_bytes as Uint8Array | string) : null,
             supersedesBlockId: (r.supersedes_block_id as string | null) ?? null,
             active: (r.active as number) === 1,
             createdAt: r.created_at as number,

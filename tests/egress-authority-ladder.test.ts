@@ -178,6 +178,29 @@ test("egress-lane-io: probe failure degrades to legacy — flow NOT advanced (#3
     }
 });
 
+test("egress-lane-io: validated create reanchors after a probe failure, while append remains legacy", () => {
+    const H = open();
+    const session = { metadata: {} } as unknown as Session;
+    try {
+        recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma")], systemText: "sys", nowMs: 1 });
+        const badCore = [M("m2", "beta"), M("m1", "alpha"), M("m4", "delta")];
+        const before = H.store.egressStateMaxSeq(S);
+        const append = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: badCore, log: quiet, armed: true, reanchor: false });
+        assert.equal(append.recordCore, null, "append/probe failure remains non-recording");
+        assert.equal(recordAuthorityTurn(H.store, S, append, "sys", quiet, undefined, true, false), null);
+        assert.equal(H.store.egressStateMaxSeq(S), before);
+
+        const create = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: badCore, log: quiet, armed: true, reanchor: true });
+        assert.equal(create.recordCore, badCore, "validated create promotes fresh client truth after probe failure");
+        assert.equal(create.swappedCore, badCore);
+        const served = recordAuthorityTurn(H.store, S, create, "sys", quiet, undefined, true, true);
+        assert.deepEqual(served?.map((m) => m.id), badCore.map((m) => m.id));
+        assert.deepEqual(H.store.egressStateView(S).filter((r) => r.msgid !== "egress-system").map((r) => r.msgid), ["m2", "m1", "m4"]);
+    } finally {
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
 test("egress-lane-io: no healthy point → hard fail + egressFlowUnreadable latch (ruling 7439-5)", () => {
     const H = open();
     const session = { metadata: {} } as unknown as Session;

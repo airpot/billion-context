@@ -273,6 +273,20 @@ describe("resolveStoredDecompositions (#3301)", () => {
         assert.equal(calls, 1, "tried-set suppresses repeat lookups");
     });
 
+    test("a staged lookup leaves the existing memo untouched until reconciliation commits", () => {
+        const session = lookupSession(2);
+        const prior = { a0: 1 };
+        session.metadata.foldStoredTried = prior;
+        const source = { rows: () => [] };
+        const commits: Array<() => void> = [];
+        resolveStoredDecompositions(session, "s1", wireIds, source, (commit) => commits.push(commit));
+        assert.equal(session.metadata.foldStoredTried, prior);
+        assert.deepEqual(prior, { a0: 1 });
+        assert.equal(commits.length, 1);
+        commits[0]!();
+        assert.deepEqual(session.metadata.foldStoredTried, { a0: 1, a1: 1 });
+    });
+
     test("latest-seq-per-id wins, neighbors kept, output sorted by seq", () => {
         const rows: StoredRow[] = [
             { seq: 1, msgId: "r1", content: JSON.stringify(msg("r1", "assistant", "OLD", { contentType: "reasoning" })) },

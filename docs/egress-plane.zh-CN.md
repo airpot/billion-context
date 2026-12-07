@@ -63,11 +63,13 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 ## 4. 一轮的生命周期
 
 1. **准备**——插件轮到达，车道仲裁选中 egress 路径；**`recordEgressTurn`** 把本轮出站视图与上一轮 diff，**立即（准备阶段，不是保存）追加 I/D/U 行到 flow**——单事务：事务内 `nextSeqs`（密度安全，#7574）、并发写守卫、然后把同一批 op 应用到**物化 state 行**（I 插入 + `pos` 后移、U 就地改、D 物理删 + 前移），最后跑不变量检查（state 行数 == live 视图长度，7773 §6）。
-2. **Pin**——pin 通道用 op log 存活视图校验宿主的 msgid 信封（`snapPinLiveIds`，有界 serving 读）。失配 ⇒ 该轮降级（发 full 信号，下轮重锚），永不拒绝。
+2. **Pin**——旧 msgid 通道用 op log 存活视图校验身份（`snapPinLiveIds`，有界 serving 读）；失配时请求全量重发。`x_bili_env` 协议则要求 pin 成功：create 失败返回 `400 envelope_malformed`，append 失败返回 `400 envelope_reanchor`，不静默改用内容派生 id。
 3. **Kernel**——kernel 输入**从 flow 重放**（服务端权威）。折叠决策 = 下一轮的 flow 操作 + **块表操作**（摘要块生命周期的 I/U，带 `one`/`full`）。
 4. **上游**——回复中继；pf 头盖章。
 5. **保存**——会话信封保存为**仅索引**（bootstrap 起冻结）；**块记录器**把 `state.blocks` 与 `egress_block_state` diff，追加块 I/U 行，每行盖 `flow_op_seq = flow.MAX(op_seq)`。无逐轮统一 ingest（KDD #23）。
 6. **重启**——加载时重放 flow → `egress_state`（物化）；`tsStamps`/token 统计**从重放推导**，不再持久化；kstate 只留残差清单。state 副本损坏时，serving 读**全史重放重建**后照常服务（flow 是正史）；FLOW 本身不可重放时，`recoverEgressBase` 走**一趟全史 walk**（`egressFlowWalkBack`）：最新健康前缀截掉尾部、会话从那里继续；无任何健康点 ⇒ 响亮硬失败（7439-5）。
+
+**已知冷重建限制**：字符串 `generation` 可能落盘为 null、重载后变为 `1`；仅改变 `expanded` 不会产生 U 操作。块元数据（包括 refs）在重启后完整保留尚未得到验证。egress 与 plugin envelope 开关仍为 opt-in。
 
 ## 5. 为什么更快
 

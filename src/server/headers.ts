@@ -1,4 +1,5 @@
 import { BILI_HOST_RECOVERY_OWNER_HEADER } from "../util.js";
+import { SESSION_POOL_LOCAL_MS_HEADER, SESSION_POOL_OWNER_HEADER } from "../session-headers.js";
 
 /** Session ids are client-provided verbatim (#286) — sanitize before using
  *  one in a debug-dump FILENAME so a hostile value cannot escape the dir. */
@@ -38,6 +39,8 @@ export const UPSTREAM_HOP_HEADERS = new Set([
     "x-bili-pf-seq",
     "x-bili-pf-tail-ids",
     "x-bili-pf-delta",
+    SESSION_POOL_LOCAL_MS_HEADER,
+    SESSION_POOL_OWNER_HEADER,
     // #5658: incremental-lane turn correlation id — the native plugin stamps it
     // on a diverted model request alongside x-bili-plugin-turn to correlate the
     // applied-seq ack. Pure host↔bili bookkeeping; like the pf-* handshake

@@ -1,12 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
+import { IncomingMessage } from "node:http";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { SessionStore } from "../src/persist.ts";
+import { loadOptions } from "../src/config.ts";
+import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
+import { prepareResponses } from "../src/server/prepare-responses.ts";
 import { Session, cacheBlockContent, snapshotMessages } from "../src/session.ts";
+import type { UnifiedShadow } from "../src/storage/shadow.ts";
 import { renderHandoff } from "../src/export.ts";
-import { createInitialState, defaultCountTokens } from "acp-kernel";
+import { createCore, createInitialState, defaultCountTokens, defaultPrompts } from "acp-kernel";
+import { responsesToCore, type ResponseInputItem } from "acp-kernel/wire";
 import { rmrf } from "./tmp-rm.ts";
 
 // readRecord() inspects raw on-disk session files directly (bypassing the
@@ -251,6 +257,295 @@ test("#2960 ⑤ full mode: the table holds the raw tail even when the envelope t
         });
     } finally {
         process.env.BILI_STORAGE_UNIFIED = prevMode ?? "legacy";
+        rmrf(dir);
+    }
+});
+
+test("SQLite-only raw saves skip the folded envelope snapshot and restore the original tail", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-tail-rows-only-"));
+    const prevMode = process.env.BILI_STORAGE_UNIFIED;
+    const prevWriter = process.env.BILI_STORAGE_JSON_WRITER;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    process.env.BILI_STORAGE_JSON_WRITER = "off";
+    try {
+        await withTailEnv("10", async () => {
+            const s = makeSession("rows-only");
+            s.meta.protocol = "responses";
+            s.inFlight = 1;
+            withBlock(s);
+            snapshotMessages(s, [
+                { id: "m1", role: "user", contentType: "text", text: "OLD-ORIGINAL-one" },
+                { id: "m2", role: "assistant", contentType: "text", text: "OLD-ORIGINAL-two" },
+                { id: "m3", role: "user", contentType: "text", text: "TAIL-QUESTION" },
+            ]);
+            const raw = s.lastMessages;
+            const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });
+            try {
+                const shadow = Reflect.get(store, "shadow") as UnifiedShadow;
+                assert.ok(shadow);
+                const record = shadow.record.bind(shadow);
+                const observed: { snapshot: unknown; raw: unknown }[] = [];
+                shadow.record = (value, rawTail, liveCcr) => {
+                    observed.push({ snapshot: (value as { messages?: unknown }).messages, raw: rawTail?.lastMessages });
+                    record(value, rawTail, liveCcr);
+                };
+                assert.equal((await store.flushSessionNow(s)).ok, true);
+                store.ingestRowsNow(s);
+                assert.deepEqual(observed, [{ snapshot: undefined, raw }, { snapshot: undefined, raw }]);
+            } finally {
+                store.cancelAll();
+                store.closeQuietly();
+            }
+            const reopen = new SessionStore({ dir, enabled: true, debounceMs: 0 });
+            try {
+                const restored = reopen.loadSync(s.id, s.meta);
+                assert.ok(restored);
+                assert.deepEqual(restored.lastMessages?.map(({ id, text }) => ({ id, text })),
+                    raw?.map(({ id, text }) => ({ id, text })));
+                assert.notEqual(restored.lastMessagesFolded, true);
+                assert.equal(restored.state.blocks[0]?.summary, s.state.blocks[0]?.summary);
+            } finally {
+                reopen.cancelAll();
+                reopen.closeQuietly();
+            }
+        });
+    } finally {
+        process.env.BILI_STORAGE_UNIFIED = prevMode ?? "legacy";
+        if (prevWriter === undefined) delete process.env.BILI_STORAGE_JSON_WRITER;
+        else process.env.BILI_STORAGE_JSON_WRITER = prevWriter;
+        rmrf(dir);
+    }
+});
+
+test("a save queued during a long Responses turn sees the new kernel state and raw tail together", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-tail-responses-publish-"));
+    const previousMode = process.env.BILI_STORAGE_UNIFIED;
+    const previousWriter = process.env.BILI_STORAGE_JSON_WRITER;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    process.env.BILI_STORAGE_JSON_WRITER = "off";
+    const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });
+    _setStoreForTest(store);
+    const request = new IncomingMessage(new Socket());
+    try {
+        const session = makeSession("responses-publish");
+        session.meta.protocol = "responses";
+        session.inFlight = 1;
+        const input: ResponseInputItem[] = Array.from({ length: 4097 }, (_, i) => ({
+            type: "message", role: i % 2 === 0 ? "user" : "assistant", content: `Message ${i}`,
+        }));
+        const { msgs: previous } = responsesToCore({ input: input.slice(0, -1) });
+        snapshotMessages(session, previous);
+        const core = createCore();
+        const processTurn = core.processTurn.bind(core);
+        const committed = Promise.withResolvers<{ rowIds: string[]; lastPassIds: string[] | undefined }>();
+        core.processTurn = (turn) => {
+            const result = processTurn(turn);
+            store.setSessionCommitListener((id) => {
+                const tail = store.unifiedTailSeqs(id) ?? [];
+                const rows = store.unifiedTailViewRows(id);
+                const ids = new Map(rows?.map((row) => [row.seq, row.msgId]));
+                committed.resolve({ rowIds: tail.map((seq) => ids.get(seq) ?? "missing"),
+                    lastPassIds: session.state.lastPassIds?.map(String) });
+            });
+            store.scheduleSave(session);
+            return result;
+        };
+        const opts = loadOptions({ ...process.env, ACP_UPSTREAM: "http://127.0.0.1:8199", BILI_ROLLOUT_EGRESS_PLANE: "0" });
+        const prepared = await prepareResponses({ input, model: "fixture", stream: true }, request, opts, core,
+            opts.kernelConfig, defaultPrompts, {}, () => {}, session,
+            { value: session.id, source: "header", clientProvided: true }, false, opts.upstream, 200_000, undefined, false);
+        assert.equal(prepared.originalMessages.length, input.length);
+        const expected = prepared.originalMessages.map((message) => String(message.id));
+        const firstCommit = await Promise.race([committed.promise, Promise.resolve(undefined)]);
+        assert.ok(firstCommit, "a save was committed before returning the prepared request");
+        assert.equal(firstCommit.rowIds.length, expected.length, "the first save must include the newest turn");
+        assert.deepEqual(firstCommit.rowIds, expected);
+        assert.deepEqual(firstCommit.lastPassIds, expected);
+    } finally {
+        request.destroy();
+        store.cancelAll();
+        _resetStoreForTest();
+        if (previousMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = previousMode;
+        if (previousWriter === undefined) delete process.env.BILI_STORAGE_JSON_WRITER;
+        else process.env.BILI_STORAGE_JSON_WRITER = previousWriter;
+        rmrf(dir);
+    }
+});
+
+test("SQLite snapshot flush records durability before yielding and preserves a newer save", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-tail-readback-"));
+    const prevMode = process.env.BILI_STORAGE_UNIFIED;
+    const prevWriter = process.env.BILI_STORAGE_JSON_WRITER;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    process.env.BILI_STORAGE_JSON_WRITER = "off";
+    try {
+        const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });
+        try {
+            const session = makeSession("rows-readback");
+            session.meta.protocol = "responses";
+            session.inFlight = 1;
+            session.revisionEpoch = 1;
+            snapshotMessages(session, Array.from({ length: 4096 }, (_, i) => ({
+                id: `raw-${i}`, role: "user", contentType: "text", text: `message ${i}`,
+            })));
+            const shadow = Reflect.get(store, "shadow") as UnifiedShadow;
+            const record = shadow.record.bind(shadow);
+            const entered = Promise.withResolvers<void>();
+            const release = Promise.withResolvers<void>();
+            shadow.record = (value, rawTail, liveCcr, deferReadback) => record(value, rawTail, liveCcr,
+                deferReadback && ((run) => deferReadback(async () => {
+                    entered.resolve();
+                    await release.promise;
+                    await run();
+                })));
+            const durable = Reflect.get(store, "durableRevision") as Map<string, number>;
+            const commits: string[] = [];
+            store.setSessionCommitListener((id) => commits.push(id));
+            let finished = false;
+            const flush = store.flushSessionNow(session, true).then((result) => {
+                finished = true;
+                return result;
+            });
+            try {
+                await Promise.race([entered.promise, flush]);
+                assert.equal(finished, false, "the request is still waiting for the sample");
+                assert.equal(durable.get(session.id), 1);
+                assert.deepEqual(commits, [session.id]);
+                assert.equal(shadow.stats.verifyOk, 0);
+
+                session.stats.requests = 4;
+                session.revisionEpoch = 2;
+                store.scheduleSave(session);
+                await new Promise<void>((resolve) => setImmediate(resolve));
+                assert.equal(durable.get(session.id), 2);
+                assert.equal(shadow.viewFor(session.id)?.stats.requests, 4);
+                assert.deepEqual(commits, [session.id, session.id]);
+                assert.equal(shadow.stats.verifyOk, 1, shadow.stats.lastError ?? "the newer view was verified");
+            } finally {
+                release.resolve();
+                await flush;
+            }
+            assert.deepEqual(await flush, { ok: true, epoch: 1 });
+            assert.equal(durable.get(session.id), 2, "the old flush must not replace the newer receipt");
+            assert.equal(shadow.stats.verifyOk, 1, "the superseded sample must not publish");
+            assert.equal(shadow.stats.verifyDrift, 0);
+        } finally {
+            store.cancelAll();
+            store.closeQuietly();
+        }
+    } finally {
+        process.env.BILI_STORAGE_UNIFIED = prevMode ?? "legacy";
+        if (prevWriter === undefined) delete process.env.BILI_STORAGE_JSON_WRITER;
+        else process.env.BILI_STORAGE_JSON_WRITER = prevWriter;
+        rmrf(dir);
+    }
+});
+
+test("ordinary SQLite writer defers sampled verification until the in-request flush yields", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-tail-readback-writer-on-"));
+    const prevMode = process.env.BILI_STORAGE_UNIFIED;
+    const prevWriter = process.env.BILI_STORAGE_JSON_WRITER;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    process.env.BILI_STORAGE_JSON_WRITER = "on";
+    try {
+        const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });
+        try {
+            const session = makeSession("rows-readback-writer-on");
+            session.meta.protocol = "responses";
+            session.inFlight = 1;
+            session.revisionEpoch = 1;
+            snapshotMessages(session, Array.from({ length: 4096 }, (_, i) => ({
+                id: `raw-${i}`, role: "user", contentType: "text", text: `message ${i}`,
+            })));
+            const shadow = Reflect.get(store, "shadow") as UnifiedShadow;
+            const record = shadow.record.bind(shadow);
+            const entered = Promise.withResolvers<void>();
+            const release = Promise.withResolvers<void>();
+            shadow.record = (value, rawTail, liveCcr, deferReadback) => record(value, rawTail, liveCcr,
+                deferReadback && ((run) => deferReadback(async () => {
+                    entered.resolve();
+                    await release.promise;
+                    await run();
+                })));
+            let finished = false;
+            const flush = store.flushSessionNow(session, true).then((result) => {
+                finished = true;
+                return result;
+            });
+            try {
+                await Promise.race([entered.promise, flush]);
+                assert.equal(finished, false, "ordinary writer must wait for its deferred sample");
+                assert.equal(shadow.stats.verifyOk, 0, "verification begins only after the writer yields");
+            } finally {
+                release.resolve();
+                await flush;
+            }
+            assert.deepEqual(await flush, { ok: true, epoch: 1 });
+            assert.equal(shadow.stats.verifyOk, 1, shadow.stats.lastError ?? "deferred sample passes");
+            assert.equal(shadow.stats.verifyDrift, 0);
+        } finally {
+            store.cancelAll();
+            store.closeQuietly();
+        }
+    } finally {
+        process.env.BILI_STORAGE_UNIFIED = prevMode ?? "legacy";
+        if (prevWriter === undefined) delete process.env.BILI_STORAGE_JSON_WRITER;
+        else process.env.BILI_STORAGE_JSON_WRITER = prevWriter;
+        rmrf(dir);
+    }
+});
+
+test("ordinary SQLite writer defers sampled verification until the in-request flush yields", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bili-tail-readback-writer-on-"));
+    const prevMode = process.env.BILI_STORAGE_UNIFIED;
+    const prevWriter = process.env.BILI_STORAGE_JSON_WRITER;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    process.env.BILI_STORAGE_JSON_WRITER = "on";
+    try {
+        const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });
+        try {
+            const session = makeSession("rows-readback-writer-on");
+            session.meta.protocol = "responses";
+            session.inFlight = 1;
+            session.revisionEpoch = 1;
+            snapshotMessages(session, Array.from({ length: 4096 }, (_, i) => ({
+                id: `raw-${i}`, role: "user", contentType: "text", text: `message ${i}`,
+            })));
+            const shadow = Reflect.get(store, "shadow") as UnifiedShadow;
+            const record = shadow.record.bind(shadow);
+            const entered = Promise.withResolvers<void>();
+            const release = Promise.withResolvers<void>();
+            shadow.record = (value, rawTail, liveCcr, deferReadback) => record(value, rawTail, liveCcr,
+                deferReadback && ((run) => deferReadback(async () => {
+                    entered.resolve();
+                    await release.promise;
+                    await run();
+                })));
+            let finished = false;
+            const flush = store.flushSessionNow(session, true).then((result) => {
+                finished = true;
+                return result;
+            });
+            try {
+                await Promise.race([entered.promise, flush]);
+                assert.equal(finished, false, "ordinary writer must wait for its deferred sample");
+                assert.equal(shadow.stats.verifyOk, 0, "verification starts only after yielding");
+            } finally {
+                release.resolve();
+                await flush;
+            }
+            assert.deepEqual(await flush, { ok: true, epoch: 1 });
+            assert.equal(shadow.stats.verifyOk, 1, shadow.stats.lastError ?? "deferred sample passes");
+            assert.equal(shadow.stats.verifyDrift, 0);
+        } finally {
+            store.cancelAll();
+            store.closeQuietly();
+        }
+    } finally {
+        process.env.BILI_STORAGE_UNIFIED = prevMode ?? "legacy";
+        if (prevWriter === undefined) delete process.env.BILI_STORAGE_JSON_WRITER;
+        else process.env.BILI_STORAGE_JSON_WRITER = prevWriter;
         rmrf(dir);
     }
 });

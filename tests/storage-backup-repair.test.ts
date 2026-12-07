@@ -7,15 +7,13 @@
  * this suite pins their contracts:
  *   1. backup = online VACUUM INTO snapshot, quick_check-verified before it
  *      counts, retention prunes to the newest N;
- *   2. repair --from = backup verified (quick_check + sessions readable),
- *      broken index quarantined IN PLACE (evidence kept), backup COPIED in
- *      (never moved), re-verified after the swap;
+ *   2. repair --from = a read-only SQLite snapshot is verified before the
+ *      broken index is quarantined; the source is never moved;
  *   3. repair without --from = no-backup salvage: row-by-row extraction
  *      from the corrupt file into a fresh schema — broken page ranges
- *      bisect to single rows, a corrupt cell nulls its own column, small
- *      tables survive intact, WITHOUT ROWID tables are copied whole (no
- *      rowid to walk), and any table the salvager cannot read is reported
- *      as skipped and counts as loss (exit 1) — never silently emptied;
+ *      bisect to single rows, a corrupt cell nulls its own column, duplicate
+ *      keys are reported, and WITHOUT ROWID tables fall back to key reads.
+ *      Unreadable tables count as loss (exit 1) — never silently emptied;
  *      the result self-verifies before the swap;
  *   4. every swap path refuses while another live process holds
  *      index.db.lock (#4175 pid discipline — a quarantined file must not be
@@ -25,8 +23,9 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openSqliteDatabase, probeBuiltinSqlite, probeHostBetterSqlite3 } from "../src/storage/driver.js";
@@ -40,6 +39,15 @@ import {
 
 const HAS_ENGINE = probeBuiltinSqlite() || probeHostBetterSqlite3();
 const SKIP_NO_ENGINE = HAS_ENGINE ? undefined : "no SQLite engine available on this host";
+const SKIP_NO_DBSTAT = HAS_ENGINE ? (() => {
+    const db = openSqliteDatabase(":memory:").db;
+    try {
+        db.prepare("SELECT 1 FROM dbstat LIMIT 1").all();
+        return undefined;
+    } catch {
+        return "SQLite dbstat is unavailable";
+    } finally { db.close(); }
+})() : SKIP_NO_ENGINE;
 
 function tmpDir(): string {
     return mkdtempSync(join(tmpdir(), "bili-backup-repair-"));
@@ -74,6 +82,30 @@ function buildSeedDb(dir: string): string {
     insKv.run("lane:1", "cursor", JSON.stringify({ n: 42 }), now);
     db.close();
     return dbPath;
+}
+
+/** Byte surgery: overwrite the SECOND cell pointer of a table's leaf root
+ *  page with the first. The b-tree scan then yields the first cell TWICE —
+ *  the 2026-12-03 field shape ("Multiple uses for byte N of page M" +
+ *  "Rowid out of order" on quick_check; a range scan returns one rowid
+ *  twice, and the overwritten pointer's row is a genuine gap). Deterministic
+ *  at the byte level, unlike the 1/3 XOR window. Returns the cell count. */
+function corruptDuplicateCellPointer(dbPath: string, table: string): number {
+    const { db } = openSqliteDatabase(dbPath);
+    const root = db.prepare("SELECT rootpage FROM sqlite_master WHERE name = ?").get(table) as { rootpage: number };
+    const ps = db.prepare("PRAGMA page_size").get() as { page_size: number };
+    db.close();
+    const buf = readFileSync(dbPath);
+    const off = (root.rootpage - 1) * ps.page_size;
+    const type = buf[off];
+    // 13 = leaf table page; 10 = leaf index page (WITHOUT ROWID tables).
+    assert.ok(type === 13 || type === 10, `expected a leaf page for ${table}, got page type ${type}`);
+    const ncell = buf.readUInt16BE(off + 3);
+    assert.ok(ncell >= 2, `expected >= 2 cells in ${table}, got ${ncell}`);
+    const p0 = buf.readUInt16BE(off + 8);
+    buf.writeUInt16BE(p0, off + 10);
+    writeFileSync(dbPath, buf);
+    return ncell;
 }
 
 /** Flip a 4096-byte window at ~1/3 of the file — the durability-test
@@ -210,7 +242,7 @@ test("backup: a failed snapshot cannot displace an earlier verified backup", { s
     }
 });
 
-test("repair --from: verifies the backup, quarantines in place, copies (never moves)", { skip: SKIP_NO_ENGINE }, async () => {
+test("repair --from: verifies a snapshot, quarantines in place, never moves the backup", { skip: SKIP_NO_ENGINE }, async () => {
     const dir = tmpDir();
     try {
         const dbPath = buildSeedDb(dir);
@@ -354,6 +386,315 @@ test("repair (no --from): a corrupt WITHOUT ROWID table is reported as loss, not
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
+});
+
+test("repair (no --from): a duplicate cell pointer in a rowid table de-dups instead of aborting the run", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    try {
+        const dbPath = buildSeedDb(dir);
+        corruptDuplicateCellPointer(dbPath, "sessions");
+        assert.equal(quickCheckVerdict(dbPath).ok, false, "precondition: the corrupt index must fail quick_check");
+        const r = await runStorageRepairCommand({ dir, json: true });
+        assert.equal(r.code, 1, "duplicate b-tree entries indicate partial recovery");
+        assert.doesNotMatch(r.text, /aborted mid-run/, "a dup rowid must not abort the whole salvage (the 2026-12-03 failure)");
+        const data = JSON.parse(r.text) as {
+            mode: string;
+            rowsDups: number;
+            skippedTables: string[];
+            quarantined: string[];
+            tables: Array<{ table: string; total: number | null; salvaged: number; lost: number; dups: number; note?: string }>;
+        };
+        assert.equal(data.mode, "salvage");
+        const sessions = data.tables.find((t) => t.table === "sessions");
+        assert.ok(sessions, "sessions in the per-table report");
+        // The scan yields rowid 1 twice and never rowid 2 (its pointer was
+        // destroyed — a gap, indistinguishable from a deletion): kept once,
+        // the other row survives, nothing is "lost" in the report.
+        assert.equal(sessions.total, 3, JSON.stringify(sessions));
+        assert.equal(sessions.salvaged, 2, JSON.stringify(sessions));
+        assert.equal(sessions.dups, 1, JSON.stringify(sessions));
+        assert.equal(sessions.lost, 0, JSON.stringify(sessions));
+        const content = data.tables.find((t) => t.table === "content");
+        assert.ok(content && content.salvaged === 21, "an intact rowid table still salvages fully");
+        assert.equal(data.rowsDups, 1, "dups are surfaced at the top level too");
+        assert.ok(!data.skippedTables.includes("l1_world"), "healthy empty tables are not skipped");
+        assert.ok(data.quarantined.some((f) => f.includes("index.db.corrupt-")), "the corrupt original is quarantined in place");
+        assert.equal(quickCheckVerdict(dbPath).ok, true, "the salvaged db self-verifies before it counts");
+        const ro = openSqliteDatabase(dbPath);
+        try {
+            const ids = (ro.db.prepare("SELECT session_id FROM sessions ORDER BY session_id").all() as Array<{ session_id: string }>).map((x) => x.session_id);
+            assert.deepEqual(ids, ["s0-seed", "s2-seed"], "the dup row landed once; the destroyed-pointer row is the honest gap");
+        } finally {
+            ro.db.close();
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("repair (no --from): a duplicate primary key in a WITHOUT ROWID table keeps the surviving rows", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    try {
+        const dbPath = buildSeedDb(dir);
+        corruptDuplicateCellPointer(dbPath, "kv_store");
+        assert.equal(quickCheckVerdict(dbPath).ok, false, "precondition: the corrupt index must fail quick_check");
+        const r = await runStorageRepairCommand({ dir, json: true });
+        assert.equal(r.code, 1, "duplicate composite keys indicate partial recovery");
+        const data = JSON.parse(r.text) as {
+            mode: string;
+            skippedTables: string[];
+            tables: Array<{ table: string; total: number | null; salvaged: number; lost: number; dups: number; note?: string }>;
+        };
+        const kv = data.tables.find((t) => t.table === "kv_store");
+        assert.ok(kv, "kv_store in the per-table report");
+        // The leaf re-lists its first cell (PK (lane:1, cursor) sorts before
+        // (lane:1, state)): the scan returns cursor twice and never state.
+        // Old code: one UNIQUE throw lost the WHOLE table. First occurrence
+        // wins now; the gap is not "loss".
+        assert.equal(kv.total, 2, JSON.stringify(kv));
+        assert.equal(kv.salvaged, 1, JSON.stringify(kv));
+        assert.equal(kv.dups, 1, JSON.stringify(kv));
+        assert.equal(kv.lost, 0, JSON.stringify(kv));
+        assert.ok(!kv.note, `a duplicate key is not "unreadable (corrupt)": ${kv.note}`);
+        assert.ok(!data.skippedTables.includes("kv_store"));
+        const sessions = data.tables.find((t) => t.table === "sessions");
+        assert.ok(sessions && sessions.salvaged === 3, "rowid tables unaffected");
+        assert.equal(quickCheckVerdict(dbPath).ok, true, "the salvaged db self-verifies before it counts");
+        const ro = openSqliteDatabase(dbPath);
+        try {
+            // node:sqlite rows are null-prototype objects — map to plain
+            // shapes before the strict deepEqual.
+            const rows = (ro.db.prepare("SELECT namespace, key FROM kv_store").all() as Array<{ namespace: string; key: string }>)
+                .map((x) => ({ namespace: x.namespace, key: x.key }));
+            assert.deepEqual(rows, [{ namespace: "lane:1", key: "cursor" }], "the dup key landed once, the destroyed-pointer key is the gap");
+        } finally {
+            ro.db.close();
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("repair falls back to composite-key reads when a WITHOUT ROWID value overflows onto a corrupt page", { skip: SKIP_NO_DBSTAT }, async () => {
+    const dir = tmpDir();
+    try {
+        const target = buildSeedDb(dir);
+        const db = openSqliteDatabase(target).db;
+        let overflow: number;
+        let pageSize: number;
+        try {
+            db.prepare("UPDATE kv_store SET value_json=? WHERE namespace='lane:1' AND key='state'").run("x".repeat(200_000));
+            overflow = (db.prepare("SELECT pageno FROM dbstat WHERE name='kv_store' AND pagetype='overflow' ORDER BY pageno LIMIT 1").get() as { pageno: number }).pageno;
+            pageSize = (db.prepare("PRAGMA page_size").get() as { page_size: number }).page_size;
+        } finally { db.close(); }
+        const bytes = readFileSync(target);
+        bytes.writeUInt32BE(0xffffffff, (overflow - 1) * pageSize);
+        writeFileSync(target, bytes);
+        assert.equal(quickCheckVerdict(target).ok, false);
+        const result = await runStorageRepairCommand({ dir, json: true });
+        assert.equal(result.code, 1, result.text);
+        const data = JSON.parse(result.text) as { tables: Array<{ table: string; salvaged: number; lost: number; note?: string }> };
+        const kv = data.tables.find((entry) => entry.table === "kv_store");
+        assert.ok(kv && !kv.note, JSON.stringify(kv));
+        assert.equal(kv.salvaged, 1);
+        assert.equal(kv.lost, 1);
+        const restored = openSqliteDatabase(target).db;
+        try {
+            const rows = restored.prepare("SELECT namespace, key FROM kv_store").all() as Array<{ namespace: string; key: string }>;
+            assert.deepEqual(rows.map((r) => [r.namespace, r.key]), [["lane:1", "cursor"]]);
+        } finally { restored.close(); }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("repair snapshots committed WAL from a read-only source without changing its files", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    const sourceDir = tmpDir();
+    try {
+        const target = buildSeedDb(dir);
+        corruptAtThird(target);
+        const source = buildSeedDb(sourceDir);
+        const writer = openSqliteDatabase(source).db;
+        try {
+            writer.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
+            writer.prepare("UPDATE sessions SET meta_json=? WHERE session_id=?").run('{"wal":true}', "s0-seed");
+            writer.prepare("UPDATE kv_store SET value_json=? WHERE namespace=? AND key=?").run('{"wal":42}', "lane:1", "state");
+            assert.ok(statSync(`${source}-wal`).size > 0);
+            const mainBefore = readFileSync(source);
+            const walBefore = readFileSync(`${source}-wal`);
+            chmodSync(source, 0o444);
+            try {
+                const result = await runStorageRepairCommand({ dir, from: source, json: true });
+                assert.equal(result.code, 0, result.text);
+                assert.deepEqual(readFileSync(source), mainBefore);
+                assert.deepEqual(readFileSync(`${source}-wal`), walBefore);
+                const restored = openSqliteDatabase(target).db;
+                try {
+                    assert.equal((restored.prepare("SELECT meta_json FROM sessions WHERE session_id='s0-seed'").get() as { meta_json: string }).meta_json, '{"wal":true}');
+                    assert.equal((restored.prepare("SELECT value_json FROM kv_store WHERE namespace='lane:1' AND key='state'").get() as { value_json: string }).value_json, '{"wal":42}');
+                } finally { restored.close(); }
+            } finally { chmodSync(source, 0o666); }
+        } finally { writer.close(); }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(sourceDir, { recursive: true, force: true });
+    }
+});
+
+test("repair snapshots a concurrently writing source as one transaction", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    const sourceDir = tmpDir();
+    const target = buildSeedDb(dir);
+    corruptAtThird(target);
+    const source = buildSeedDb(sourceDir);
+    const seed = openSqliteDatabase(source).db;
+    seed.exec("CREATE TABLE snapshot_guard (id INTEGER PRIMARY KEY, value INTEGER); INSERT INTO snapshot_guard VALUES (1,0),(2,0)");
+    seed.close();
+    const child = spawn(process.execPath, ["--no-warnings", "-e", `
+        const { DatabaseSync } = require('node:sqlite');
+        const db = new DatabaseSync(process.argv[1]);
+        db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0');
+        let n = 0;
+        function write() {
+            db.exec('BEGIN IMMEDIATE');
+            const stmt = db.prepare('UPDATE snapshot_guard SET value=? WHERE id=?');
+            stmt.run(++n, 1); stmt.run(n, 2); db.exec('COMMIT');
+            if (n === 1) process.send('ready');
+            setTimeout(write, 1);
+        }
+        process.on('message', () => { db.close(); process.exit(0); });
+        write();
+    `, source], { stdio: ["ignore", "ignore", "pipe", "ipc"] });
+    try {
+        await new Promise<void>((resolve, reject) => {
+            child.once("message", () => resolve());
+            child.once("error", reject);
+            child.once("exit", (code) => reject(new Error(`writer exited before ready: ${code}`)));
+        });
+        const result = await runStorageRepairCommand({ dir, from: source, json: true });
+        assert.equal(result.code, 0, result.text);
+        const restored = openSqliteDatabase(target).db;
+        try {
+            const values = (restored.prepare("SELECT value FROM snapshot_guard ORDER BY id").all() as Array<{ value: number }>).map((r) => r.value);
+            assert.ok(values[0] > 0);
+            assert.deepEqual(values, [values[0], values[0]], "no transaction may be torn");
+        } finally { restored.close(); }
+    } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+            const exited = once(child, "exit");
+            if (child.connected) child.send("stop");
+            await exited;
+        }
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(sourceDir, { recursive: true, force: true });
+    }
+});
+
+test("repair refuses a mismatched or malformed WAL before quarantine", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    const sourceDir = tmpDir();
+    try {
+        const target = buildSeedDb(dir);
+        corruptAtThird(target);
+        const targetBefore = readFileSync(target);
+        const source = buildSeedDb(sourceDir);
+        const badWal = Buffer.alloc(32, 0xff);
+        writeFileSync(`${source}-wal`, badWal);
+        const sourceBefore = readFileSync(source);
+        const result = await runStorageRepairCommand({ dir, from: source });
+        assert.equal(result.code, 1, result.text);
+        assert.match(result.text, /WAL/);
+        assert.deepEqual(readFileSync(target), targetBefore);
+        assert.deepEqual(readFileSync(source), sourceBefore);
+        assert.deepEqual(readFileSync(`${source}-wal`), badWal);
+        assert.deepEqual(listQuarantined(dir), []);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(sourceDir, { recursive: true, force: true });
+    }
+});
+
+test("repair refuses a WAL from a database with a different page size", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    const sourceDir = tmpDir();
+    const foreignDir = tmpDir();
+    try {
+        const target = buildSeedDb(dir);
+        corruptAtThird(target);
+        const targetBefore = readFileSync(target);
+        const source = buildSeedDb(sourceDir);
+        const foreign = openSqliteDatabase(join(foreignDir, "foreign.db")).db;
+        try {
+            foreign.exec("PRAGMA page_size=8192; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(x); INSERT INTO t VALUES (1)");
+            const wal = readFileSync(join(foreignDir, "foreign.db-wal"));
+            writeFileSync(`${source}-wal`, wal);
+            const result = await runStorageRepairCommand({ dir, from: source });
+            assert.equal(result.code, 1, result.text);
+            assert.match(result.text, /mismatched WAL/);
+            assert.deepEqual(readFileSync(target), targetBefore);
+            assert.deepEqual(readFileSync(`${source}-wal`), wal);
+            assert.deepEqual(listQuarantined(dir), []);
+        } finally { foreign.close(); }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(sourceDir, { recursive: true, force: true });
+        rmSync(foreignDir, { recursive: true, force: true });
+    }
+});
+
+test("repair reports success when only a rebuildable index is corrupt", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    try {
+        const target = buildSeedDb(dir);
+        const source = openSqliteDatabase(target).db;
+        try {
+            const insert = source.prepare("INSERT INTO sessions (rowid, session_id, protocol, status, created_at, updated_at, meta_json, stats_json) VALUES (?, ?, 'openai', 'active', 1, 1, '{}', '{}')");
+            insert.run(-2, "negative-rowid");
+            insert.run(0, "zero-rowid");
+        } finally { source.close(); }
+        corruptDuplicateCellPointer(target, "sqlite_autoindex_sessions_1");
+        assert.equal(quickCheckVerdict(target).ok, false);
+        const result = await runStorageRepairCommand({ dir, json: true });
+        assert.equal(result.code, 0, result.text);
+        const data = JSON.parse(result.text) as { ok: boolean; rowsLost: number; rowsDups: number; skippedTables: string[] };
+        assert.equal(data.ok, true);
+        assert.equal(data.rowsLost, 0);
+        assert.equal(data.rowsDups, 0);
+        assert.deepEqual(data.skippedTables, []);
+        assert.equal(quickCheckVerdict(target).ok, true);
+        const restored = openSqliteDatabase(target).db;
+        try {
+            const rows = restored.prepare("SELECT rowid FROM sessions ORDER BY rowid").all() as Array<{ rowid: number }>;
+            assert.deepEqual(rows.map((row) => row.rowid), [-2, 0, 1, 2, 3]);
+        } finally { restored.close(); }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("repair salvages good rows around a poison row and reports partial failure", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    try {
+        const target = buildSeedDb(dir);
+        const db = openSqliteDatabase(target).db;
+        try {
+            db.exec("PRAGMA ignore_check_constraints=ON");
+            const insert = db.prepare("INSERT INTO egress_flow (session_id, op_seq, row_type, payload, created_at) VALUES (?, ?, ?, '{}', 1)");
+            insert.run("s0-seed", 1, "I");
+            insert.run("s0-seed", 2, "poison");
+            insert.run("s0-seed", 3, "D");
+        } finally { db.close(); }
+        corruptDuplicateCellPointer(target, "kv_store");
+        assert.equal(quickCheckVerdict(target).ok, false);
+        const result = await runStorageRepairCommand({ dir, json: true });
+        assert.equal(result.code, 1, result.text);
+        const data = JSON.parse(result.text) as { rowsLost: number; tables: Array<{ table: string; salvaged: number; lost: number }> };
+        const flow = data.tables.find((x) => x.table === "egress_flow");
+        assert.equal(flow?.salvaged, 2);
+        assert.equal(flow?.lost, 1);
+        assert.ok(data.rowsLost >= 1);
+        const restored = openSqliteDatabase(target).db;
+        try {
+            assert.deepEqual((restored.prepare("SELECT op_seq FROM egress_flow ORDER BY op_seq").all() as Array<{ op_seq: number }>).map((r) => r.op_seq), [1, 3]);
+        } finally { restored.close(); }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("repair refuses while another live process holds index.db.lock", { skip: SKIP_NO_ENGINE }, async () => {

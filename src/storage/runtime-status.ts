@@ -299,6 +299,7 @@ interface StorageRuntimeStatus {
     frozenEnvelopeSessions: number;
     /** #5408: per-session detail behind the count — which sessions and since when. */
     frozenEnvelopeDetails: { id: string; sinceMs: number }[];
+    ingestFailures: number;
 }
 
 function getStorageRuntimeStatus(): StorageRuntimeStatus {
@@ -367,6 +368,7 @@ function getStorageRuntimeStatus(): StorageRuntimeStatus {
         backup: state.backup,
         frozenEnvelopeSessions: sidecar?.frozenEnvelopeIds.size ?? 0,
         frozenEnvelopeDetails: sidecar?.frozenEnvelopeDetails() ?? [],
+        ingestFailures: sidecar?.ingestFailures ?? 0,
     };
 }
 
@@ -383,6 +385,7 @@ interface StorageStatusWire {
     bootstrapFailure: { atMs: number; reason: string } | null;
     cooldownRemainingMs: number | null;
     sidecarDisabled: boolean;
+    sidecarLastError: string | null;
     /** #3135 ④/#3818: drift observability on the wire. */
     verifyDrift: number;
     driftedSessions: number;
@@ -396,6 +399,7 @@ interface StorageStatusWire {
     frozenEnvelopeSessions: number;
     /** #5408: which sessions are frozen and since when — a bare count cannot be acted on. */
     frozenEnvelopeDetails: { id: string; sinceMs: number }[];
+    ingestFailures: number;
 }
 
 function splitBrainWire(cur: SplitBrainContestInput | null): { sessionId: string; title?: string; self: SplitBrainIdentity; peer: SplitBrainIdentity; at: number } | null {
@@ -417,6 +421,8 @@ export function storageStatusWire(): StorageStatusWire {
         bootstrapFailure: st.bootstrapFailure,
         cooldownRemainingMs: st.cooldownRemainingMs,
         sidecarDisabled: st.sidecarDisabled,
+        sidecarLastError: st.sidecarLastError,
+        ingestFailures: st.ingestFailures,
         verifyDrift: st.verifyDrift,
         driftedSessions: st.driftedSessions,
         integrity: st.integrity,

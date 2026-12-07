@@ -13,6 +13,7 @@ import { setLogCapture } from "../src/logger.ts";
 import { strippedResponseIdWarning } from "../src/util.ts";
 import { createResponsesAdapter } from "../src/loop/index.ts";
 import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
+import { SESSION_POOL_LOCAL_MS_HEADER, SESSION_POOL_OWNER_HEADER } from "../src/session-headers.ts";
 
 // #1954: bili's Responses adapter replays `input` as the FULL conversation and
 // strips `previous_response_id`, so it cannot materialize the history a native-
@@ -113,9 +114,11 @@ function textDone(): string {
     ].join("");
 }
 
-async function withProxy(fn: (url: string, bodies: string[]) => Promise<void>): Promise<void> {
+async function withProxy(fn: (url: string, bodies: string[], upstreamHeaders: http.IncomingHttpHeaders[]) => Promise<void>): Promise<void> {
     const bodies: string[] = [];
+    const upstreamHeaders: http.IncomingHttpHeaders[] = [];
     const upstream = http.createServer((req, res) => {
+        upstreamHeaders.push(req.headers);
         const chunks: Buffer[] = [];
         req.on("data", (c: Buffer) => chunks.push(c));
         req.on("end", () => {
@@ -161,12 +164,38 @@ async function withProxy(fn: (url: string, bodies: string[]) => Promise<void>): 
     await listen(proxy);
     const proxyPort = (proxy.address() as { port: number }).port;
     try {
-        await fn(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/responses`, bodies);
+        await fn(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/responses`, bodies, upstreamHeaders);
     } finally {
         await close(proxy);
         await close(upstream);
     }
 }
+
+test("the regular Responses endpoint ignores experimental pool headers", async () => {
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    _resetSessionsForTest();
+    setRegistryForTest({});
+    await withProxy(async (url, bodies, upstreamHeaders) => {
+        const body = JSON.stringify({ model: "gpt-chain-1954", stream: true, input: [{ type: "message", role: "user", content: "Verify routing" }] });
+        for (const agent of ["zcode", "codex", undefined]) {
+            const headers = {
+                "content-type": "application/json", "x-session-id": `regular-responses-${agent ?? "wire"}`,
+                ...(agent ? { "x-bili-plugin": agent } : {}),
+                [SESSION_POOL_LOCAL_MS_HEADER]: "1", [SESSION_POOL_OWNER_HEADER]: "1:other-process",
+            };
+            const response = await fetch(url, { method: "POST", headers, body });
+            assert.equal(response.status, 200);
+            assert.equal(response.headers.get(SESSION_POOL_LOCAL_MS_HEADER), null);
+            assert.equal(response.headers.get(SESSION_POOL_OWNER_HEADER), null);
+            await response.text();
+        }
+        assert.equal(bodies.length, 3);
+        for (const headers of upstreamHeaders) {
+            assert.equal(headers[SESSION_POOL_LOCAL_MS_HEADER], undefined);
+            assert.equal(headers[SESSION_POOL_OWNER_HEADER], undefined);
+        }
+    });
+});
 
 async function driveDeltaContinuation(url: string, bodies: string[], keepEnv: string | undefined): Promise<void> {
     const prev = process.env.ACP_KEEP_RESPONSE_ID;

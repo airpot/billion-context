@@ -71,6 +71,7 @@ import { asciiHeaderValue, fetchManifest, fetchProxyManifestVersion, fetchProxyV
 import { createForkAdopter, sideShapedBody } from "./fork-adopt.js";
 import { detectWireFormat } from "acp-kernel/wire";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire } from "./pi-msgids.js";
+import { createEnvelopeAttach, zipWireEntries } from "./envelope-attach.js";
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap } from "./dsh-compaction-disable.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
@@ -2839,6 +2840,28 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // pipeline — dropping it is a separate follow-up, not this PR.
     const INC_PENDING_TTL_MS = 30_000; // matches omp-native / opencode-native
     const incPendingAcks = new Map<string, { sid: string; url: string; messages: IncrementalWireMessage[]; system: unknown; base: string; at: number }>();
+    // #8187: the shared new-Envelope SDK (same instance state as pi) — create/
+    // append cmd, x-bili-ack bookkeeping, minimal-body build. Bail reasons
+    // (unsupported wire, walker failure, reanchor) degrade to the legacy
+    // x-bili-msg-ids stamp below, byte-identical to before — and log once
+    // per (session, reason) via logDshEnvelopeBail (gate-off bails stay
+    // silent steady-state; see the scoping note at the stamp site).
+    const dshEnvelope = createEnvelopeAttach();
+    // 2026-12-04 review (PR #8225): the pre-attach bails used to ride the
+    // legacy lane SILENTLY — a gate-on session whose id seam cannot prove
+    // pairing for a turn full-resent with zero signal in any log (the same
+    // field failure mode pi.ts logLegacyLaneBail exists for). Mirror that
+    // once-per-(session, reason) cadence. Gate-off / no-sid bails keep
+    // lastBail empty (per-call reset in the SDK), so steady state stays silent.
+    const loggedDshEnvelopeBails = new Set<string>();
+    function logDshEnvelopeBail(sid: string | undefined, why: string): void {
+        if (!sid) return;
+        const key = `${sid}\u0000${why}`;
+        if (loggedDshEnvelopeBails.has(key)) return;
+        if (loggedDshEnvelopeBails.size > 64) loggedDshEnvelopeBails.clear();
+        loggedDshEnvelopeBails.add(key);
+        console.error(`bili-native-dsh: envelope bail — sid=${sid} — ${why} — this request rides the legacy x-bili-msg-ids full-resend lane (byte-identical to pre-envelope behavior); the legacy channel stays server-supported until #8187 item 1 retires it`);
+    }
     async function maybeIncrementalNative(url: string, init: RequestInit | undefined): Promise<void> {
         if (!register.toolsReady || init === undefined) return;
         const attr = attributionOf(ctx);
@@ -2897,7 +2920,29 @@ export async function apply(ctx: PluginContext): Promise<void> {
         incPendingAcks.set(turnId, { sid, url, messages: parsed.messages as IncrementalWireMessage[], system: "system" in parsed ? parsed.system : undefined, base, at: Date.now() });
     }
     state.onResponse = (_url, response, headers) => {
+        // #8187: new-Envelope ack bookkeeping — the server answers the minimal
+        // envelope body with x-bili-ack "<op_seq>,<elements>" on 200; the
+        // shared SDK records it so the next dispatch stamps `append` with a
+        // fresh anchor. ANY non-200 must reach the SDK too: its contract
+        // (envelope-client.ts noteResponse) is "any failure → forget the ack —
+        // create is the ONLY recovery path". Gating on the ack header (which
+        // the server stamps only on 200) kept a dead anchor after a hard 400
+        // and looped envelope_reanchor forever. The conversation header is
+        // stamped by the client on every envelope turn, and the SDK's own
+        // `sent` set filters to envelope dispatches — so it alone is the gate
+        // (pi precedent, pi.ts noteEnvelopeResponse).
+        const conversationId = headers?.["x-bili-plugin-conversation"];
         const turnId = headers?.[INCREMENTAL_TURN_ID_HEADER];
+        if (conversationId !== undefined && turnId !== undefined
+            && dshEnvelope.noteResponse(conversationId, response.status, response.headers, turnId)) {
+            const err = dshEnvelope.client.lastError;
+            const key = `${conversationId}\u0000fault\u0000${err}`;
+            if (err && !loggedDshEnvelopeBails.has(key)) {
+                if (loggedDshEnvelopeBails.size > 64) loggedDshEnvelopeBails.clear();
+                loggedDshEnvelopeBails.add(key);
+                console.error(`bili-native-dsh: envelope FAULT for ${conversationId} — ${err} — next turn retries create without protocol fallback`);
+            }
+        }
         if (turnId === undefined) return; // not an incremental dispatch — nothing to attribute (#3329)
         const pending = incPendingAcks.get(turnId);
         if (pending === undefined) return; // unknown/stale turn — nothing to attribute
@@ -2956,6 +3001,17 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (!register.toolsReady || init === undefined) return;
         const attr = attributionOf(ctx);
         if (attr.state !== "ok") return; // non-plugin traffic carries no msgid channel
+        // #6880 side dispatches (declared auxiliary purpose — title-gen,
+        // auto-review, single-shot aux) ride the server's SIDE LANE:
+        // passthrough + tag strip only, kernel state untouched — and that
+        // lane has no envelope splice. Attaching there would ship the
+        // minimal body (bili-only fields, NO vendor conversation) verbatim
+        // to the upstream, which 400s it and leaks the internal fields on
+        // the wire (egressplane gate finding, dsh session-title lane). Side
+        // calls were never part of the id-seam population either. Main
+        // turns carry attr.purpose UNDEFINED (the "conversation" sentinel
+        // is applied only at header-stamp time), so this can't false-fire.
+        if (attr.purpose !== undefined) return;
         // Explicit guard (review m2): once the incremental lane diverted this
         // request it owns the body — the delta form pins msgIds itself and the
         // envelope must not re-stamp it. The marker header is set atomically
@@ -2967,7 +3023,11 @@ export async function apply(ctx: PluginContext): Promise<void> {
         const parsed = (await parsedBodyOnce(init)) as Record<string, unknown> | undefined;
         if (parsed === undefined) return;
         const coreAligned = resolveEnvelopeMsgIds(parsed, dispatchScope.getStore()?.messages);
-        if (coreAligned === undefined) return;
+        if (coreAligned === undefined) {
+            dshEnvelope.attach(parsed, attr.sid, () => undefined);
+            if (dshEnvelope.lastBail) logDshEnvelopeBail(attr.sid, dshEnvelope.lastBail);
+            return;
+        }
         // #7064 §8: steady-state suppression — the pf tail-ids channel
         // (captured at the pfCaptureIds site above, same chokepoint) carries
         // anchor+new and the server pins the prefix from the ledger; the
@@ -2980,7 +3040,45 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // themselves (two-form rule: the full form is always accepted), so
         // it rides there — suppression is a per-WIRE decision, not a
         // per-session one.
-        const fmt = detectWireFormat(parsed) as string | undefined;
+        const fmt = detectWireFormat(parsed);
+        // #8187 + 4-LANE (2026-12-04 owner ruling): new-Envelope attempt —
+        // the shared SDK walks the SAME wire (all four: openai/anthropic/
+        // google/responses) and decides create/append from the ledger ack
+        // state. On success the request ships the minimal body (envelope
+        // field only; system content rides x_bili_system from the wire's own
+        // system carrier). On ANY pre-attach bail the legacy x-bili-msg-ids
+        // stamp below runs untouched — byte-identical to pre-envelope.
+        // Scoping note (2026-12-04 review): the no-fallback ruling banned the
+        // SILENT post-400 lane switch (a malformed envelope must retry its
+        // wire loudly); this is a different, pre-existing case — a turn the
+        // SDK cannot prove ids for rides the legacy channel, which the
+        // server still supports. Such bails log once per (session, reason)
+        // instead of going quiet.
+        if (fmt !== undefined) {
+            const convKey = fmt === "google" ? "contents" : fmt === "responses" ? "input" : "messages";
+            const turnId = newIncrementalTurnId();
+            const env = dshEnvelope.attach(
+                parsed as Record<string, unknown>,
+                attr.sid,
+                () => zipWireEntries(parsed[convKey], coreAligned, fmt),
+                turnId,
+            );
+            if (env !== undefined) {
+                rememberOriginalBody(turnId, body);
+                const headers = new Headers(init.headers);
+                headers.set(INCREMENTAL_TURN_ID_HEADER, turnId);
+                init.headers = headers;
+                init.body = JSON.stringify(env);
+                if (envelopeStampedFor !== attr.sid) {
+                    envelopeStampedFor = attr.sid;
+                    persistClientEvent(`dsh-envelope-new: switched to new Envelope (x_bili_env) on ${fmt} wire — legacy msg-id stamp disabled for this session`);
+                }
+                return;
+            }
+            if (dshEnvelope.lastBail) logDshEnvelopeBail(attr.sid, dshEnvelope.lastBail);
+        } else {
+            logDshEnvelopeBail(attr.sid, "wire format undetectable — envelope skipped");
+        }
         // #6785 review fix (owner): compare in the SAME space T was measured
         // in — the server stamps x-bili-pf-seq from the WIRE element total
         // (scanMessagesSpans over the messages array, leading bili-ps- system

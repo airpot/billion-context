@@ -10,11 +10,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import http from "node:http";
 import { AddressInfo } from "node:net";
+import { createInterface } from "node:readline";
 import { rmrf } from "./tmp-rm.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
@@ -38,6 +39,13 @@ function sandboxEnv(sandbox: string, extra: Record<string, string> = {}): NodeJS
         "BILI_PROVIDER_REWRITES",
         "BILI_MITM_HOSTS",
         "BILI_ZCODE_ROUTE",
+        "BILI_NATIVE_ZCODE",
+        "BILI_CONFIG_FILE",
+        "ACP_PROVIDERS",
+        "BILI_CONVERSATION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "BILI_MCP_NO_ORPHAN_ADOPT",
+        "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE",
         "NODE_TEST_CONTEXT",
     ]) {
         delete env[key];
@@ -52,8 +60,8 @@ function sandboxEnv(sandbox: string, extra: Record<string, string> = {}): NodeJS
 function spawnEntry(env: NodeJS.ProcessEnv): Harness {
     const child = spawn(process.execPath, ["--import", "tsx", ENTRY], { env, stdio: ["pipe", "pipe", "pipe"] });
     const lines: string[] = [];
-    child.stdout!.on("data", (d: Buffer) => {
-        for (const l of d.toString().split("\n")) if (l.trim()) lines.push(l.trim());
+    createInterface({ input: child.stdout! }).on("line", (line) => {
+        if (line.trim()) lines.push(line.trim());
     });
     child.stderr!.on("data", () => {});
     const exit = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
@@ -121,47 +129,198 @@ test("mcp-entry serves an idle handshake instead of dying pre-initialize (#1892 
     }
 });
 
-test("mcp-entry degraded with a healthy proxy still serves the real ACP tools (#1892 cert-MITM box)", async () => {
-    const sandbox = mkdtempSync(path.join(tmpdir(), "zcode-degraded-mitm-"));
-    const server = http.createServer((req, res) => {
-        const url = req.url ?? "";
-        if (url.startsWith("/__bili/plugin/manifest")) {
-            res.setHeader("content-type", "application/json");
-            res.end(JSON.stringify({ tools: { anthropic: [{ name: "compress", description: "fold", input_schema: { type: "object" } }] } }));
-            return;
+test("mcp-entry routes ordinary proxy calls using ZCode metadata and preserves witness refusals", { timeout: 25000 }, async () => {
+    const sandbox = mkdtempSync(path.join(tmpdir(), "zcode-session-mcp-"));
+    const zcodeData = path.join(sandbox, "zcode-data");
+    const store = path.join(zcodeData, ".zcode", "v2", "provider_config.json");
+    const upstream = "https://api.example.com/v1";
+    mkdirSync(path.dirname(store), { recursive: true });
+    writeFileSync(store, JSON.stringify({
+        schemaVersion: 1,
+        config: { providerConfigRules: { providerRules: [{ providerId: "fixture", config: { api: { baseUrl: upstream } } }] } },
+    }));
+    const requests: string[] = [];
+    const calls: Array<Record<string, unknown>> = [];
+    let storeAtManifest: string | undefined;
+    const server = http.createServer(async (req, res) => {
+        requests.push(req.url ?? "");
+        res.setHeader("content-type", "application/json");
+        switch (req.url) {
+            case "/__bili/plugin/status?conversationId=zcode&fallback=latest":
+                res.statusCode = 404;
+                res.end(JSON.stringify({ ok: false }));
+                return;
+            case "/__bili/plugin/manifest":
+                storeAtManifest ??= readFileSync(store, "utf8");
+                res.end(JSON.stringify({ tools: { anthropic: [{ name: "compress", description: "fold", input_schema: { type: "object" } }] } }));
+                return;
+            case "/__bili/plugin/runtime-info":
+                req.resume();
+                res.end(JSON.stringify({ ok: true }));
+                return;
+            case "/__bili/plugin/tool": {
+                const chunks: Buffer[] = [];
+                for await (const chunk of req) chunks.push(chunk as Buffer);
+                const call = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+                calls.push(call);
+                if (call.conversationId === "unknown") {
+                    res.statusCode = 404;
+                    res.end(JSON.stringify({ ok: false, error: "unknown plugin conversation (no model request has arrived)" }));
+                    return;
+                }
+                if (call.conversationId === "witness-conflict") {
+                    res.statusCode = 409;
+                    res.end(JSON.stringify({
+                        ok: false, error: "witness conflict", code: "TOOL_CONVERSATION_CONFLICT",
+                        witnessSessions: ["parent"], namedSessionLastSeen: 1, witnessLastSeen: 2,
+                    }));
+                    return;
+                }
+                res.end(JSON.stringify({ ok: true, result: "done" }));
+                return;
+            }
+            default:
+                req.resume();
+                res.end(JSON.stringify({ ok: true }));
         }
-        if (url.startsWith("/__bili/plugin/status")) {
-            res.setHeader("content-type", "application/json");
-            res.end(JSON.stringify({ ok: true }));
-            return;
-        }
-        res.statusCode = 404;
-        res.end(JSON.stringify({ ok: false }));
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const h = spawnEntry(sandboxEnv(sandbox, {
+        ZCODE_DATA_BASE_DIR: zcodeData,
+        BILLION_CONTEXT_ATTACH: `${origin}/`,
+        BILI_MCP_PROXY: "http://127.0.0.1:1",
+    }));
+    linesHolder = h.lines;
     try {
-        const port = (server.address() as AddressInfo).port;
-        writeEmptyPersonalStore(sandbox);
-        const env = sandboxEnv(sandbox, {
-            ZCODE_DATA_BASE_DIR: path.join(sandbox, "zcode-data"),
-            BILI_MCP_PROXY: `http://127.0.0.1:${port}`,
+        h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+        h.send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+        await waitFor(() => h.lines.length >= 2, "initialize and tools/list");
+        const list = byId(h.lines, 2) as { result?: { tools?: { name: string }[] } };
+        assert.equal(list.result?.tools?.[0]?.name, "compress");
+        assert.ok(storeAtManifest);
+        assert.ok(storeAtManifest.includes(`${origin}/bili/${upstream}`));
+        assert.doesNotMatch(storeAtManifest, /x-bili-plugin/);
+        assert.match(readFileSync(store, "utf8"), /"x-bili-plugin": "zcode"/);
+        const call = (id: number, name: string, args: Record<string, unknown>, meta?: Record<string, unknown>) => {
+            h.send({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args, _meta: meta } });
+        };
+        call(3, "compress", { conversation_id: "legacy-model-id", end: "m00013" }, {
+            session_id: "sess_parent",
+            "com.zcode/request-context": { session_id: "sess_parent" },
+            threadId: "legacy-thread",
+            "claudecode/toolUseId": "legacy-tool-call",
         });
-        const h = spawnEntry(env);
-        linesHolder = h.lines;
-        try {
-            h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } } });
-            h.send({ jsonrpc: "2.0", method: "notifications/initialized" });
-            h.send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
-            await waitFor(() => h.lines.length >= 2, "initialize + tools/list responses");
-            const list = byId(h.lines, 2) as { result?: { tools?: { name?: string }[] } };
-            assert.equal(list.result?.tools?.[0]?.name, "compress");
-            h.child.stdin!.end();
-            assert.equal(await h.exit, 0);
-        } finally {
-            if (h.child.exitCode === null) h.child.kill();
+        call(4, "search_context", { conversation_id: "target", query: "needle" }, {
+            "com.zcode/request-context": { session_id: "sess_subagent_agent_child" },
+        });
+        call(5, "compress", {}, { session_id: "sess_unknown" });
+        call(6, "compress", {}, { session_id: "sess_witness-conflict" });
+        call(7, "compress", { conversation_id: "legacy-id" });
+        call(8, "compress", {}, { session_id: "sess_parent", "com.zcode/request-context": { session_id: "sess_child" } });
+        call(9, "compress", {}, { session_id: "sess_subagent_agent_" });
+        call(10, "compress", {}, { session_id: "subagent_agent_sess_once" });
+        await waitFor(() => h.lines.length >= 10, "tool results");
+        assert.equal((byId(h.lines, 3).result as { isError?: boolean }).isError, false);
+        assert.equal((byId(h.lines, 4).result as { isError?: boolean }).isError, false);
+        assert.equal((byId(h.lines, 7).result as { isError?: boolean }).isError, false);
+        for (const [id, pattern] of [
+            [5, /no model request has arrived/], [6, /witness conflict/], [8, /conflicting.*ZCode.*session.*ID/i],
+        ] as const) {
+            const result = byId(h.lines, id).result as { isError?: boolean; content?: { text?: string }[] };
+            assert.equal(result?.isError, true);
+            assert.match(result.content?.[0]?.text ?? "", pattern);
         }
+        assert.deepEqual(calls.sort((a, b) => String(a.conversationId).localeCompare(String(b.conversationId))), [
+            { conversationId: "child", tool: "search_context", args: { conversation_id: "target", query: "needle" } },
+            { conversationId: "legacy-id", tool: "compress", args: {} },
+            { conversationId: "parent", tool: "compress", args: { end: "m00013" } },
+            { conversationId: "sess_once", tool: "compress", args: {} },
+            { conversationId: "subagent_agent_", tool: "compress", args: {} },
+            { conversationId: "unknown", tool: "compress", args: {} },
+            { conversationId: "witness-conflict", tool: "compress", args: {} },
+        ]);
+        assert.equal(requests.includes("/__bili/plugin/register"), false);
+        assert.ok(requests.includes("/__bili/plugin/runtime-info"));
+        assert.deepEqual(requests.filter((url) => url.includes("fallback=latest")), ["/__bili/plugin/status?conversationId=zcode&fallback=latest"]);
+        h.child.stdin!.end();
+        assert.equal(await h.exit, 0);
     } finally {
+        if (h.child.exitCode === null && h.child.signalCode === null) h.child.kill();
+        await h.exit;
         server.close();
+        server.closeAllConnections();
         rmrf(sandbox);
     }
 });
+
+for (const mode of ["legacy discovery", "explicit proxy", "unavailable explicit proxy"] as const) {
+    test(`degraded mcp-entry with ${mode}`, { timeout: 25000 }, async () => {
+        const sandbox = mkdtempSync(path.join(tmpdir(), "zcode-degraded-proxy-"));
+        const unavailable = mode === "unavailable explicit proxy";
+        const requests: string[] = [];
+        const calls: unknown[] = [];
+        const server = http.createServer(async (req, res) => {
+            requests.push(req.url ?? "");
+            res.setHeader("content-type", "application/json");
+            if (req.url === "/__bili/plugin/manifest") {
+                res.end(JSON.stringify({ tools: { anthropic: [{ name: "compress", input_schema: { type: "object" } }] } }));
+            } else if (req.url === "/__bili/plugin/status?conversationId=zcode&fallback=latest") {
+                res.statusCode = unavailable ? 503 : 404;
+                res.end(JSON.stringify({ ok: false }));
+            } else if (req.url === "/__bili/plugin/tool") {
+                const chunks: Buffer[] = [];
+                for await (const chunk of req) chunks.push(chunk as Buffer);
+                calls.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+                res.end(JSON.stringify({ ok: true, result: "done" }));
+            } else {
+                req.resume();
+                res.statusCode = 404;
+                res.end(JSON.stringify({ ok: false }));
+            }
+        });
+        let fallbackHits = 0;
+        const fallback = http.createServer((req, res) => {
+            fallbackHits++;
+            req.resume();
+            res.setHeader("content-type", "application/json");
+            res.end(JSON.stringify({ ok: true, tools: { anthropic: [{ name: "compress" }] } }));
+        });
+        await Promise.all([server, fallback].map((listener) => new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve))));
+        const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+        const fallbackOrigin = `http://127.0.0.1:${(fallback.address() as AddressInfo).port}`;
+        writeEmptyPersonalStore(sandbox);
+        const h = spawnEntry(sandboxEnv(sandbox, {
+            ZCODE_DATA_BASE_DIR: path.join(sandbox, "zcode-data"),
+            BILI_MCP_PROXY: mode === "legacy discovery" ? origin : fallbackOrigin,
+            BILI_MCP_DEFAULT_ORIGIN: fallbackOrigin,
+            ...(mode === "legacy discovery" ? {} : { BILLION_CONTEXT_ATTACH: origin }),
+            ...(unavailable ? { BILI_CONVERSATION_ID: "stale" } : {}),
+        }));
+        linesHolder = h.lines;
+        try {
+            h.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+            h.send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+            h.send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "compress", arguments: {} } });
+            await waitFor(() => h.lines.length >= 3, "initialize and degraded tool responses");
+            const list = byId(h.lines, 2) as { result?: { tools?: { name?: string }[] } };
+            assert.deepEqual(list.result?.tools?.map((tool) => tool.name), unavailable ? [] : ["compress"]);
+            const call = byId(h.lines, 3).result as { isError?: boolean; content?: { text?: string }[] };
+            assert.equal(call.isError, unavailable);
+            if (unavailable) assert.match(call.content?.[0]?.text ?? "", /bili is idle/);
+            assert.deepEqual(calls, unavailable ? [] : [{ tool: "compress", args: {} }]);
+            assert.equal(requests.includes("/__bili/plugin/register"), false);
+            assert.equal(fallbackHits, 0);
+            h.child.stdin!.end();
+            assert.equal(await h.exit, 0);
+        } finally {
+            if (h.child.exitCode === null && h.child.signalCode === null) h.child.kill();
+            await h.exit;
+            for (const listener of [server, fallback]) {
+                listener.close();
+                listener.closeAllConnections();
+            }
+            rmrf(sandbox);
+        }
+    });
+}

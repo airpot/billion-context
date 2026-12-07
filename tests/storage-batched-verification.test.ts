@@ -150,6 +150,77 @@ test("later block batches detect changed, missing and extra block contents", (t)
     }
 });
 
+test("cooperative readback compares the committed view after the live input changes", async (t) => {
+    const { store, shadow, view } = fixture(t);
+    view.lastMessages!.push(...Array.from({ length: 4096 }, (_, i) => message(i + 1000)));
+    // The persist lane supplies a lazily hydrated content store via a Proxy.
+    const contentStore = new Proxy({ version: 1 as const, byHash: {}, byRef: {} }, {});
+    let readback: (() => Promise<void>) | undefined;
+    shadow.record(view, undefined, contentStore, (run) => { readback = run; });
+    assert.ok(readback, "the sample must use the deferred path");
+    assert.ok(store.ingestWatermark(view.id), "the transaction already landed");
+    assert.equal(shadow.stats.verifyOk, 0);
+    view.lastMessages![70].text = "new live state";
+    const messageWithMedia = view.lastMessages![69] as CoreMessage & { rawOpenaiContent: { image_url: { url: string } } };
+    messageWithMedia.rawOpenaiContent.image_url.url = "changed live media";
+    view.state.messageRefs.byRaw.ghost = "m00002";
+    view.state.blocks[0].active = true;
+    view.blockContents.get("b1")!.full.text = "changed live original";
+    view.metadata.liveOnly = true;
+    await readback();
+    assert.equal(shadow.stats.verifyOk, 1, shadow.stats.lastError ?? "sample must pass");
+    assert.equal(shadow.stats.verifyDrift, 0);
+});
+
+for (const who of ["same connection", "peer connection"] as const) {
+    test(`cooperative readback discards an older verdict after a write on the ${who}`, async (t) => {
+        const { store, shadow, dbPath, view } = fixture(t);
+        view.lastMessages!.push(...Array.from({ length: 4096 }, (_, i) => message(i + 1000)));
+        const sample = () => {
+            let readback: (() => Promise<void>) | undefined;
+            shadow.record(view, { lastMessages: view.lastMessages! }, undefined, (run) => { readback = run; });
+            assert.ok(readback, "the save must schedule a readback");
+            return readback();
+        };
+        const runSnapshot = store.readSnapshotAsync.bind(store);
+        let changed = false;
+        t.mock.method(store, "readSnapshotAsync", <T>(read: (reader: UnifiedStore) => Promise<T>) => runSnapshot(async (reader) => {
+            if (!changed) {
+                const before = reader.getSessionRow(view.id);
+                assert.ok(before, "pin the read transaction before the competing write");
+                if (who === "same connection") {
+                    assert.ok(store.archiveBlock(view.id, "b69", { archiveDir: path.join(path.dirname(dbPath), "archive") }).ok);
+                } else {
+                    const { db } = openSqliteDatabase(dbPath);
+                    try {
+                        db.prepare("UPDATE sessions SET stats_json = ? WHERE session_id = ?").run('{"requests":2}', view.id);
+                    } finally {
+                        db.close();
+                    }
+                }
+                assert.deepEqual(reader.getSessionRow(view.id), before);
+                changed = true;
+            }
+            return read(reader);
+        }));
+        shadow.driftedSessions.add(view.id);
+        shadow.driftStreaks.set(view.id, 2);
+        shadow.frozenEnvelopeIds.add(view.id);
+        await sample();
+        assert.ok(changed, shadow.stats.lastError ?? "the competing write ran");
+        assert.equal(shadow.stats.verifyOk, 0);
+        assert.equal(shadow.stats.verifyDrift, 0);
+        assert.equal(shadow.driftStreaks.get(view.id), 2);
+        assert.equal(shadow.envelopeFrozen(view.id), true);
+        assert.ok(store.ingestWatermark(view.id));
+
+        // The next save retries the discarded sample without waiting 20 ingests.
+        await sample();
+        assert.equal(shadow.stats.verifyOk, 1, shadow.stats.lastError ?? "the current sample must pass");
+        assert.equal(shadow.envelopeFrozen(view.id), false);
+    });
+}
+
 test("missing and retired tail rows remain visible as drift", (t) => {
     for (const retired of [false, true]) {
         const { store, shadow, dbPath, view } = fixture(t);

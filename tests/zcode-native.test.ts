@@ -650,6 +650,36 @@ test("repairSharedStoreDrift reverts to direct when nothing live remains (#1623)
     }
 });
 
+test("explicit attach repairs only to the pinned origin and keeps it on exit", async () => {
+    await withHealthServer(async (pinned) => {
+        const dir = dataDir();
+        const env = { BILLION_CONTEXT_ATTACH: `${pinned}/` };
+        const foreign = "http://127.0.0.1:18789";
+        const checked: string[] = [];
+        let healthy = false;
+        const findReplacement = async () => assert.fail("explicit attach must not look for replacements");
+        try {
+            await routeZcodeConfig({ origin: foreign, env, dataDir: dir, log: NO_LOG });
+            const before = readFileSync(storeFile(dir), "utf8");
+            const repair = () => repairSharedStoreDrift({
+                selfOrigin: pinned, env, dataDir: dir, log: NO_LOG, findReplacement,
+                probe: async (origin) => { checked.push(origin); return origin === pinned && healthy; },
+            });
+            assert.equal(await repair(), "pinned");
+            assert.equal(readFileSync(storeFile(dir), "utf8"), before);
+            healthy = true;
+            assert.equal(await repair(), "repointed-self");
+            assert.deepEqual(checked, [foreign, pinned, foreign, pinned]);
+            assert.equal(detectCurrentZcodeOrigin(dir, env), pinned);
+            const routed = readFileSync(storeFile(dir), "utf8");
+            assert.equal(await handoffZcodeRoutingOnExit({ ownOrigin: pinned, env, dataDir: dir, log: NO_LOG, findReplacement }), "pinned");
+            assert.equal(readFileSync(storeFile(dir), "utf8"), routed);
+        } finally {
+            rmrf(dir);
+        }
+    });
+});
+
 test("handoffZcodeRoutingOnExit leaves a foreign pointer untouched (#1623)", async () => {
     const dir = dataDir();
     try {

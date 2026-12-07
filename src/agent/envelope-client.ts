@@ -8,14 +8,8 @@
 // `x_bili_env`; the server re-canonicalizes, aligns against the egress
 // ledger and acks the tail in `x-bili-ack` ("<op_seq>,<element count>").
 //
-// Recovery: after any failed turn the previous ack is FORGOTTEN (next turn
-// re-sends `create`, which converges the ledger). ONE escape from that
-// loop: a 400 + `x-bili-env-fault: envelope_malformed` means the PAYLOAD
-// ITSELF is unacceptable (client/server version skew, an uncarriable
-// shape) — re-creating would 400 forever (the 2026-11-30 field livelock),
-// so the session is permanently disabled for the envelope and falls to the
-// legacy full-resend. `envelope_reanchor` stays recoverable (ledger drift,
-// a fresh create re-anchors).
+// Failed turns clear the ack and retry with create. Malformed payloads are
+// reported to the host; they never silently switch to the legacy protocol.
 
 export interface EnvEntry {
     id: string;
@@ -34,29 +28,61 @@ export interface EnvPayload {
     entries: EnvEntry[];
 }
 
+export type EnvelopeRequestToken = object | string;
+
 export class EnvelopeClientState {
-    /** sid -> the envelope tail the server last ACKED: the seq (server
-     *  observation, log/dbg only — the client never echoes it) and the id
-     *  of the last entry covered by the ack (the next append's ANCHOR). */
     private acks = new Map<string, { seq: number; lastId: string }>();
-    private sent = new Set<string>();
-    /** sid -> id of the LAST entry of the envelope just attached — promoted
-     *  to the ack anchor only when the response comes back 200 + x-bili-ack. */
-    private lastSent = new Map<string, string>();
-    /** sids the server rejected as `envelope_malformed` — permanently on
-     *  the legacy path for this process (a re-create would 400 forever).
-     *  Capped like the other maps. */
-    private disabled = new Set<string>();
+    private pending = new Map<string, Map<EnvelopeRequestToken | undefined, { order: number; lastId: string }>>();
+    private latest = new Map<string, number>();
+    private seenSeq = new Map<string, number>();
+    private legacyBlocked = new Set<string>();
+    private legacyBlockedAll = false;
+    private order = 0;
+    lastError = "";
 
     constructor(private ackCap = 4096) {}
 
-    /** lastSent is capped like acks: a sid whose response never comes back
-     *  (crash, network drop) must not grow the map forever. */
-    private rememberLastSent(sid: string, id: string): void {
-        this.lastSent.set(sid, id);
-        if (this.lastSent.size > this.ackCap) {
-            const oldest = this.lastSent.keys().next().value;
-            if (oldest !== undefined) this.lastSent.delete(oldest);
+    private trim<T>(map: Map<string, T>): void {
+        if (map.size > this.ackCap) {
+            const oldest = map.keys().next().value;
+            if (oldest !== undefined) map.delete(oldest);
+        }
+    }
+
+    private blockLegacy(sid: string): void {
+        this.acks.delete(sid);
+        this.legacyBlocked.add(sid);
+        if (this.legacyBlocked.size > this.ackCap) {
+            this.legacyBlockedAll = true;
+            this.legacyBlocked.clear();
+        }
+    }
+
+    private remember(sid: string, lastId: string, token: EnvelopeRequestToken | undefined): void {
+        const order = ++this.order;
+        this.latest.set(sid, order);
+        this.trim(this.latest);
+        let pending = this.pending.get(sid);
+        if (pending === undefined) {
+            pending = new Map();
+            this.pending.set(sid, pending);
+            if (this.pending.size > this.ackCap) {
+                const oldest = this.pending.entries().next();
+                if (!oldest.done) {
+                    if (oldest.value[1].has(undefined)) this.blockLegacy(oldest.value[0]);
+                    this.pending.delete(oldest.value[0]);
+                }
+            }
+        }
+        if ((token === undefined && (pending.size > 0 || this.legacyBlockedAll || this.legacyBlocked.has(sid))) || pending.has(token)) {
+            this.blockLegacy(sid);
+            pending.delete(undefined);
+            return;
+        }
+        pending.set(token, { order, lastId });
+        if (pending.size > this.ackCap) {
+            const oldest = pending.keys().next();
+            if (!oldest.done) pending.delete(oldest.value);
         }
     }
 
@@ -67,55 +93,50 @@ export class EnvelopeClientState {
      * last entry (anchorId + only the newer entries); create otherwise
      * (fresh session, branch shrank — compaction/fork — no ack yet, or the
      * acked id vanished from the branch). */
-    shape(sid: string, entries: EnvEntry[]): EnvPayload | undefined {
+    shape(sid: string, entries: EnvEntry[], token?: EnvelopeRequestToken): EnvPayload | undefined {
         if (!sid || entries.length === 0) return undefined;
-        if (this.disabled.has(sid)) return undefined; // malformed 400 — legacy full-resend, permanently
-        const ack = this.acks.get(sid);
+        const pending = this.pending.get(sid);
+        const ambiguous = token === undefined && ((pending?.size ?? 0) > 0 || this.legacyBlockedAll || this.legacyBlocked.has(sid));
+        const ack = ambiguous ? undefined : this.acks.get(sid);
         const at = ack !== undefined ? entries.findIndex((e) => e.id === ack.lastId) : -1;
+        this.remember(sid, entries[entries.length - 1].id, token);
         if (ack !== undefined && at > 0 && at < entries.length - 1) {
-            const tail = entries.slice(at + 1);
-            this.rememberLastSent(sid, tail[tail.length - 1].id);
-            this.sent.add(sid);
-            return { v: 1, cmd: "append", anchorId: ack.lastId, entries: tail };
+            return { v: 1, cmd: "append", anchorId: ack.lastId, entries: entries.slice(at + 1) };
         }
-        this.rememberLastSent(sid, entries[entries.length - 1].id);
-        this.sent.add(sid);
         return { v: 1, cmd: "create", entries };
     }
 
-    /** Record (or reset) the ack from a response. Only consulted for the
-     *  sid that just sent an envelope — a concurrent legacy response never
-     *  stamps the state. 200 + well-formed ack → remember; anything else →
-     *  FORGET the previous ack (the next turn re-sends `create`, which
-     *  converges the ledger). Forgetting matters: a stale anchor kept after
-     *  a hard 400 would re-append into the same `envelope_reanchor` and
-     *  loop forever — create is the ONLY recovery path. EXCEPT a
-     *  400 + x-bili-env-fault: envelope_malformed, where even re-creating
-     *  loops (the payload itself is unacceptable — version skew,
-     *  uncarriable shape): the sid is disabled, the session stays on the
-     *  legacy path. */
-    noteResponse(sid: string, status: unknown, headers: Record<string, unknown> | undefined): void {
-        const lastId = this.lastSent.get(sid);
-        if (!this.sent.delete(sid) || lastId === undefined) return;
-        if (status !== 200) {
-            if (status === 400 && headers?.["x-bili-env-fault"] === "envelope_malformed") {
-                this.disabled.add(sid);
-                if (this.disabled.size > this.ackCap) {
-                    const oldest = this.disabled.keys().next().value;
-                    if (oldest !== undefined) this.disabled.delete(oldest);
-                }
-            }
-            this.acks.delete(sid); // 400 envelope_reanchor / any failure → create mode
-            return;
-        }
+    /** A token must identify the actual request when turns overlap. Without
+     *  one, an overlapping session stays in create mode rather than guessing. */
+    noteResponse(sid: string, status: unknown, headers: Record<string, unknown> | undefined, token?: EnvelopeRequestToken): boolean {
+        if (token === undefined && (this.legacyBlockedAll || this.legacyBlocked.has(sid))) return false;
+        const pending = this.pending.get(sid);
+        const sent = pending?.get(token);
+        if (sent === undefined) return false;
+        pending?.delete(token);
+        if (pending?.size === 0) this.pending.delete(sid);
         const ack = headers?.["x-bili-ack"];
-        if (typeof ack !== "string" || !/^\d+,\d+$/.test(ack)) { this.acks.delete(sid); return; } // gate off / record skipped → create mode
-        const seq = Number(ack.split(",")[0]);
-        if (!Number.isInteger(seq) || seq <= 0) { this.acks.delete(sid); return; }
-        this.acks.set(sid, { seq, lastId });
-        if (this.acks.size > this.ackCap) {
-            const oldest = this.acks.keys().next().value;
-            if (oldest !== undefined) this.acks.delete(oldest);
+        const seq = typeof ack === "string" && /^\d+,\d+$/.test(ack) ? Number(ack.split(",")[0]) : 0;
+        const previousSeq = this.seenSeq.get(sid) ?? 0;
+        if (status === 200 && Number.isSafeInteger(seq) && seq > previousSeq) {
+            this.seenSeq.set(sid, seq);
+            this.trim(this.seenSeq);
         }
+        if (sent.order !== this.latest.get(sid)) {
+            const current = this.acks.get(sid);
+            if (status === 200 && Number.isSafeInteger(seq) && current !== undefined && seq > current.seq) this.acks.delete(sid);
+            return false;
+        }
+        if (status !== 200) {
+            const fault = typeof headers?.["x-bili-env-fault"] === "string" ? headers["x-bili-env-fault"] : "";
+            this.lastError = `status=${String(status)}${fault ? ` fault=${fault}` : ""}`;
+            this.acks.delete(sid);
+            return true;
+        }
+        if (!Number.isSafeInteger(seq) || seq <= 0 || seq < previousSeq) { this.acks.delete(sid); this.lastError = ""; return true; }
+        this.acks.set(sid, { seq, lastId: sent.lastId });
+        this.lastError = "";
+        this.trim(this.acks);
+        return true;
     }
 }

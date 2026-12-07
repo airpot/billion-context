@@ -744,15 +744,19 @@ export function upstreamThrottlePeekReject(
     url: string,
     headers: Record<string, string>,
     now: number = Date.now(),
-    requestModel?: string,
+    requestModel?: string | (() => string | undefined),
 ): ThrottleLocalReject | undefined {
     if (!throttle429Enabled()) return undefined;
     const { key } = holdKey(url, headers);
+    let model = requestModel;
     let rejectState: HoldState | undefined;
     for (const state of holds.values()) {
-        if (state.accountKey !== key) continue;
-        if (!state.provisional && state.model !== undefined && state.model !== requestModel) continue;
-        if (slotBlocked(state, now)) rejectState = strongerReject(rejectState, state);
+        if (state.accountKey !== key || !slotBlocked(state, now)) continue;
+        if (!state.provisional && state.model !== undefined) {
+            if (typeof model === "function") model = model();
+            if (state.model !== model) continue;
+        }
+        rejectState = strongerReject(rejectState, state);
     }
     for (const group of provisionalGroups.values()) {
         const state = group.state;

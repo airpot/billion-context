@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ExternalSummaryExecutor, externalSummaryFailureAdvice, type SummaryBudget, type SummaryCandidate, type SummaryWork } from "../src/external-summary.ts";
+import { ExternalSummaryExecutor, externalSummaryFailureAdvice, observeSummaryDispatch, type SummaryBudget, type SummaryCandidate, type SummaryWork } from "../src/external-summary.ts";
 import { setLogCapture } from "../src/logger.ts";
 
 const work: SummaryWork = { content: "Historical task evidence", instructions: "Preserve constraints and unfinished work", reference: "Read-only current task" };
@@ -154,6 +154,51 @@ test("external summary: queued work can hit its total deadline without dispatchi
     assert.equal((await executor.execute(work, [successful()], budget)).status, "success");
 });
 
+test("dispatch observation keeps shared input batches isolated and single-use", async () => {
+    const executor = new ExternalSummaryExecutor(1);
+    const entered = deferred<void>();
+    const leave = deferred<string>();
+    const shared = [work];
+    const active = observeSummaryDispatch(shared);
+    const queued = observeSummaryDispatch(shared);
+    const abort = new AbortController();
+    try {
+        const running = executor.executeBatch(active.work, [{ summarize: async () => { entered.resolve(); return leave.promise; } }], budget);
+        await entered.promise;
+        const waiting = executor.executeBatch(queued.work, [successful()], budget, abort.signal);
+        abort.abort();
+        assert.equal((await waiting).status, "cancelled");
+        assert.deepEqual(active.observation, { attached: true, started: true });
+        assert.deepEqual(queued.observation, { attached: true, started: false });
+        await assert.rejects(executor.executeBatch(active.work, [successful()], budget), /single-use/);
+        leave.resolve("done");
+        assert.equal((await running).status, "finished");
+        queued.dispose();
+        assert.equal((await executor.executeBatch(queued.work, [successful()], budget)).status, "finished");
+        assert.equal(queued.observation.started, false, "a disposed observation is not reused");
+    } finally {
+        leave.resolve("done");
+        active.dispose();
+        queued.dispose();
+    }
+});
+
+test("dispatch observation distinguishes abort before the candidate starts", async () => {
+    const executor = new ExternalSummaryExecutor(1);
+    const observed = observeSummaryDispatch([work]);
+    const controller = new AbortController();
+    let calls = 0;
+    try {
+        const pending = executor.executeBatch(observed.work, [{ summarize: async () => { calls++; return "summary"; } }], budget, controller.signal);
+        controller.abort();
+        assert.equal((await pending).status, "cancelled");
+        assert.deepEqual(observed.observation, { attached: true, started: false });
+        assert.equal(calls, 0);
+    } finally {
+        observed.dispose();
+    }
+});
+
 test("external summary: a cancelled queue entry cannot block the next operation", async () => {
     const executor = new ExternalSummaryExecutor(1);
     const entered = deferred<void>();
@@ -181,6 +226,23 @@ test("external summary: late non-cooperative results cannot succeed or exceed ca
     await leave.promise;
     assert.equal(result.status, "deadline");
     assert.equal((await executor.execute(work, [successful()], budget)).status, "success");
+});
+
+test("external summary: an uncooperative timed-out call retains its permit until it settles", async () => {
+    const executor = new ExternalSummaryExecutor(1);
+    const entered = deferred<void>();
+    const leave = deferred<string>();
+    const held = executor.execute(work, [{ summarize: async () => { entered.resolve(); return leave.promise; } }], { ...budget, targetTimeoutMs: 20 });
+    await entered.promise;
+    const result = await held;
+    assert.equal(result.status, "failed");
+    let queuedCalls = 0;
+    const queued = await executor.execute(work, [{ summarize: async () => { queuedCalls++; return "queued"; } }], { ...budget, totalTimeoutMs: 40 });
+    assert.equal(queued.status, "deadline");
+    assert.equal(queuedCalls, 0, "timeout does not release a still-running call's permit");
+    leave.resolve("too late");
+    await leave.promise;
+    assert.equal((await executor.execute(work, [successful("recovered")], budget)).status, "success");
 });
 
 test("external summary: late rejections are observed and release capacity", async () => {

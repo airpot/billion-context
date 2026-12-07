@@ -12,7 +12,7 @@
 import { runMcpStdio } from "../mcp.js";
 import { fetchManifest } from "../agent/shared.js";
 import { readProxyInstanceFile } from "../instance.js";
-import { nativeProxyScriptPath } from "../agent/native-bootstrap.js";
+import { nativeAttachOrigin, nativeProxyScriptPath } from "../agent/native-bootstrap.js";
 import { resolveZcodeNativePort } from "../config.js";
 import { closeLogger, configureLogger, log as teeLog } from "../logger.js";
 import { configureLogRetention } from "../log-retention.js";
@@ -34,6 +34,24 @@ import {
 const WATCHDOG_INTERVAL_MS = 30000;
 const WATCHDOG_FAILURE_LIMIT = 3;
 const HANDOFF_TIMEOUT_MS = 5000;
+
+function resolveZcodeCallSession(meta: Record<string, unknown> | undefined): string | { error: string } | undefined {
+    const context = meta?.["com.zcode/request-context"];
+    const scopedId = typeof context === "object" && context !== null && "session_id" in context ? context.session_id : undefined;
+    const flatId = meta?.session_id;
+    const direct = typeof flatId === "string" && flatId.trim() ? flatId : undefined;
+    const scoped = typeof scopedId === "string" && scopedId.trim() ? scopedId : undefined;
+    if (direct !== undefined && scoped !== undefined && direct !== scoped) {
+        return { error: "conflicting ZCode session IDs in tools/call metadata" };
+    }
+    let id = direct ?? scoped;
+    if (id === undefined) return;
+    // Match ZCode's x-session-id attribution. Each prefix is stripped once if a suffix remains.
+    for (const prefix of ["sess_", "subagent_agent_"]) {
+        if (id.startsWith(prefix) && id.length > prefix.length) id = id.slice(prefix.length);
+    }
+    return id.trim() || undefined;
+}
 
 export interface ZcodeWatchdogDeps {
     readonly probe?: typeof probeProxyHealth;
@@ -150,7 +168,12 @@ function installExitHandoff(state: { origin: string }, log: (msg: string) => voi
  *  (#1892): explicit pin, then the instance file the launcher keeps fresh,
  *  then the default port. First candidate that answers the health probe
  *  wins. */
-async function discoverHealthyProxyOrigin(log: (msg: string) => void): Promise<string | undefined> {
+async function discoverHealthyProxyOrigin(log: (msg: string) => void, explicitAttach: string | undefined): Promise<string | undefined> {
+    if (explicitAttach !== undefined) {
+        if (await probeProxyHealth(explicitAttach)) return explicitAttach;
+        log(`explicit attach target ${explicitAttach} is unavailable`);
+        return undefined;
+    }
     const candidates: string[] = [];
     const pinned = process.env.BILI_MCP_PROXY?.trim();
     if (pinned) candidates.push(pinned);
@@ -177,15 +200,15 @@ async function discoverHealthyProxyOrigin(log: (msg: string) => void): Promise<s
  *  traffic that proxy already intercepts); otherwise stay an idle MCP server
  *  with an empty tool list. Either way the handshake completes instead of
  *  the child dying before initialize ("Connection closed"). */
-async function serveDegraded(reason: string, log: (msg: string) => void): Promise<void> {
-    const origin = await discoverHealthyProxyOrigin(log);
+async function serveDegraded(reason: string, log: (msg: string) => void, explicitAttach: string | undefined): Promise<void> {
+    const origin = await discoverHealthyProxyOrigin(log, explicitAttach);
     if (origin) {
         process.env.BILI_MCP_PROXY = origin;
         try {
             const tools = await fetchManifest(origin, "anthropic");
             if (tools.length > 0) {
                 log(`degraded: serving the ACP tools via the existing proxy at ${origin} — native routing is inactive, compression rides whatever traffic that proxy already intercepts (cert-MITM)`);
-                runMcpStdio();
+                runMcpStdio({ resolveCallSession: resolveZcodeCallSession });
                 return;
             }
         } catch {
@@ -204,6 +227,7 @@ export async function main(): Promise<void> {
     configureLogRetention(logRetentionPolicy());
     configureLogger(defaultLogFile());
     const log = (msg: string) => teeLog("info", `[bili-zcode] ${msg}`);
+    const explicitAttach = nativeAttachOrigin(process.env);
     let bootstrap;
     try {
         bootstrap = await bootstrapZcodeNative({ log });
@@ -214,21 +238,21 @@ export async function main(): Promise<void> {
         // bootstrap threw (attach target died mid-boot, spawn failure…):
         // diagnostics are already logged. Serve idle — a plugin child that
         // dies pre-handshake is the louder failure (#1892).
-        await serveDegraded("bootstrap failed (see the bili log)", log);
+        await serveDegraded("bootstrap failed (see the bili log)", log, explicitAttach);
         return;
     }
     if (bootstrap.mode === "off") {
         unrouteZcode({ log });
-        await serveDegraded("native routing is off (BILI_ZCODE_ROUTE=none or a kill-switch)", log);
+        await serveDegraded("native routing is off (BILI_ZCODE_ROUTE=none or a kill-switch)", log, explicitAttach);
         return;
     }
     if (bootstrap.mode === "degraded") {
-        await serveDegraded(`native routing found nothing to wrap (${bootstrap.reason}) — see the bili log for next steps`, log);
+        await serveDegraded(`native routing found nothing to wrap (${bootstrap.reason}) — see the bili log for next steps`, log, explicitAttach);
         return;
     }
     const applied = bootstrap.routed;
     if (!applied) {
-        await serveDegraded("the provider store changed under us — nothing was wrapped (see the bili log)", log);
+        await serveDegraded("the provider store changed under us — nothing was wrapped (see the bili log)", log, explicitAttach);
         return;
     }
     process.env.BILI_MCP_PROXY = applied.origin;
@@ -237,8 +261,8 @@ export async function main(): Promise<void> {
         if (tools.length === 0) throw new Error("manifest returned no tools");
     } catch (err) {
         log(`ACP manifest unavailable — leaving plugin mode off: ${err instanceof Error ? err.message : String(err)}`);
-        unrouteZcode({ log });
-        await serveDegraded("the ACP manifest was unavailable — routing was reverted (see the bili log)", log);
+        if (explicitAttach === undefined) unrouteZcode({ log });
+        await serveDegraded("the ACP manifest was unavailable (see the bili log)", log, explicitAttach);
         return;
     }
     await activateZcodePluginMode(applied, { log });
@@ -247,7 +271,7 @@ export async function main(): Promise<void> {
     const state = { origin: applied.origin, policy: zcodePolicyFromEnv(process.env), failures: 0 };
     startWatchdog(state, bootstrap.externallyOwned, log);
     installExitHandoff(state, log);
-    runMcpStdio();
+    runMcpStdio({ resolveCallSession: resolveZcodeCallSession });
 }
 
 if (process.argv[1] && /(?:^|[\\/])mcp-entry\.(?:ts|js)$/.test(process.argv[1])) {

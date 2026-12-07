@@ -2,7 +2,7 @@ import http from "node:http";
 import type { AbsorbConfig, CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
 import { defaultCountTokens, buildBlockOpsSystemPrompt, renderNudgeText, viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
-import { injectResponsesDeveloperMessage, type BiliMessage, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
+import { coreToResponses, injectResponsesDeveloperMessage, type BiliMessage, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import { resolveAbsorbSettings } from "../compress-settings.js";
 import { effectivePromptCacheRouting, resolveCompressProtocol, type CompressSettings, type ProxyOptions } from "../config.js";
@@ -11,17 +11,17 @@ import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTo
 import { isSubagentPrompt } from "../session-title.js";
 import { collectSeparatorManifest, repairResponsesAssistantOrdering, type SeparatorSlot } from "./responses-ordering.js";
 import { recordNudgeObservation } from "../context-analysis.js";
-import { yieldToEventLoop } from "../yield-loop.js";
+import { yieldBeforeHeavyStep, yieldToEventLoop } from "../yield-loop.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
 import { excludeDeadRefRanges } from "../acp-status.js";
 import { mergeAdjacentConfigurationUpdates, patchResponsesInputWithToolImages as patchResponsesInput, responsesToCoreWithToolImages as responsesToCore } from "../responses-tool-output.js";
 import { dropWhitespaceResponsesMessages, normalizeResponsesMessageItems, sanitizeResponsesInputIds } from "../loop/adapter-responses.js";
-import { METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
+import { METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, reconcileFoldCoverageAsync, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { buildAnchoredView, maybeSnapshotView, noteAnchoredRender, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
 import { featureEnabled } from "../rollout.js";
-import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs } from "../msgid-pin.js";
+import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs, wirePinGroups } from "../msgid-pin.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed, pluginLaneDegraded } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
@@ -57,7 +57,7 @@ import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decision
 import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
-import { envelopeLaneGuard } from "./envelope.js";
+import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 
 export async function prepareResponses(
     parsed: ResponsesRequestBody,
@@ -81,9 +81,13 @@ export async function prepareResponses(
     const sessionId = session.id;
     const inboundMessageCount = Array.isArray(parsed.input) ? parsed.input.length : 1;
     const stream = parsed.stream === true;
-    // Plugin envelope lane guard (discussions/7978): x_bili_env is only
-    // accepted on the openai lane (v1) — strip + fail loud, mirroring it.
-    envelopeLaneGuard(parsed as Record<string, unknown>, sessionId);
+    // Plugin envelope (discussions/7978, 4-lane): strip both bili keys
+    // UNCONDITIONALLY (upstream must never see them) + the same gate-off
+    // drift 400 as every other lane. This lane ACCEPTS the envelope — the
+    // v1 "OpenAI lane only" guard is gone (2026-12-04 owner ruling: all four
+    // protocols ride the single id protocol). Entries are RESPONSES wire
+    // items (message items + function_call/function_call_output typed items).
+    const { envRaw, sysText: envSysText } = stripEnvelopeField(parsed as Record<string, unknown>, sessionId);
     ++session.stats.requests;
     // #3222: #651's reasoning-drop plan, computed on the INBOUND history before
     // core.processTurn — see planReasoningDrop for why the post-turn view is too late.
@@ -121,7 +125,7 @@ export async function prepareResponses(
     // on the body (src/msgid-pin.ts) — read and STRIPPED before any
     // projection so the real upstream never sees a field it does not know.
     // (Same discipline as the openai twin.)
-    const incomingMsgIds = (parsed as unknown as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
+    let incomingMsgIds = (parsed as unknown as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
     const incomingSeqsRaw = incomingSeqsOf(parsed);
     delete (parsed as unknown as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
     delete (parsed as unknown as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
@@ -204,6 +208,7 @@ export async function prepareResponses(
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     // #7064 §8 phase 2: x-bili-msgid-mode signal (set after stage 0 below).
     let msgidModeHeaders: Record<string, string> | undefined;
+    let envDebug: { cmd: "create" | "append"; anchorId?: string; entries: number } | undefined;
     try {
         // [#1638] Position-preserve mid-history system/developer items for
         // plugin agents and native Codex. Both append developer
@@ -244,6 +249,43 @@ export async function prepareResponses(
         // fold coverage, and byte-stable verbatim re-emission) for EVERY
         // client, not just plugin/codex; the head prefix still hoists into
         // systemParts for strict single-system upstreams (#377).
+        // Plugin envelope (discussions/7978, 4-lane) — MINIMAL BODY: an
+        // envelope session's body carries ONLY x_bili_env + model + scalars
+        // (+ x_bili_system) — NO vendor `input`. Entries are RESPONSES wire
+        // items (message items + function_call / function_call_output typed
+        // items — the wire is item-native, so the converter flows them all
+        // through the normal path). Splice at the WIRE level:
+        // create = the entries; append = the ledger's OWN rows up to and
+        // including the anchor (coreToResponses rebuilds each core's run
+        // byte-exact) + the tail. x_bili_system becomes parsed.instructions
+        // (the lane's native system carrier). Legacy bodies (input present)
+        // flow through untouched.
+        const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "responses", sessionId) : undefined;
+        if (env !== undefined) envDebug = { cmd: env.cmd, anchorId: env.anchorId, entries: env.ids.length };
+        let envSpliced: { prefixEls: number } | undefined;
+        // Append-only override for the RECORD form (see the openai lane):
+        // ledger prefix cores (element structure + client ids intact) + the
+        // tail cores canonicalized alone — never the re-canonicalized
+        // spliced wire (it would collapse the prefix's separate elements
+        // and re-mint their client ids on every append).
+        let envRecordMsgs: BiliMessage[] | undefined;
+        if (env !== undefined && (!Array.isArray(parsed.input) || (parsed.input as unknown[]).length === 0)) {
+            if (envSysText !== undefined) parsed.instructions = envSysText;
+            const entries = env.entries.map((e) => e.msg as unknown as ResponseInputItem);
+            if (env.cmd === "create") {
+                parsed.input = entries;
+            } else {
+                const { prefix, prefixEls } = rebuildAppendPrefix(sessionId, env.anchorId!);
+                envSpliced = { prefixEls };
+                const pg = wirePinGroups(prefix);
+                if (pg !== null) {
+                    const tailConv = responsesToCore({ ...parsed, input: entries });
+                    envRecordMsgs = [...prefix, ...restampTailCores(tailConv.msgs, pg.min + pg.size)];
+                }
+                parsed.input = [...coreToResponses(prefix), ...entries];
+            }
+            log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.input as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
+        }
         const projection = responsesToCore(parsed);
         if (checkpoint && checkpoint !== session.metadata.codexNativeCompactionKey) {
             const covered = coveredRealHistoryIds(session.state.blocks);
@@ -274,7 +316,19 @@ export async function prepareResponses(
             if (outcome.outbound !== fresh) projection.systemParts = outcome.outbound ? [outcome.outbound] : [];
         }
         let { msgs } = projection;
+        if (envRecordMsgs !== undefined) msgs = envRecordMsgs;
         originalMessages = msgs;
+        // Envelope checks + pin handoff (same contract as the openai lane):
+        // create → full list; append → [anchor, ...tail] short list — both
+        // feed runStage0 below, which dispatches full vs incremental pin
+        // exactly as the openai lane does (same shared stage-0 helper).
+        if (env !== undefined) {
+            checkAppendAnchor(env, sessionId);
+            checkAppendReplay(env, sessionId);
+            const handoff = envelopePinHandoff(env, msgs, sessionId, envSpliced?.prefixEls);
+            incomingMsgIds = handoff.incomingMsgIds ?? handoff.incomingTailIds;
+            log("info", `[${sessionId}] envelope: ${env.cmd} anchor=${env.anchorId ?? "-"} entries=${env.ids.length} — ids pinned ${env.cmd === "create" ? "positionally" : "anchored at the tail"}`);
+        }
         // #6181 2×2: stamp the M2 seqs carrier onto the converted array
         // (parallel to input; malformed/absent → null → the M2 fast path is
         // disabled, the full-resend world-match path still works).
@@ -307,6 +361,9 @@ export async function prepareResponses(
             convBound: session.metadata["egressAuthority"] === true ? (typeof session.metadata["pluginAgent"] === "string" && session.metadata["pluginAgent"] !== "") : undefined,
             log,
         });
+        if (env !== undefined && s0.pinned === null) {
+            throw new EnvelopeRejectError(sessionId, env.cmd === "append" ? "envelope_reanchor" : "envelope_malformed", "envelope identity could not be pinned");
+        }
         if (s0.pinned !== null) {
             msgs = s0.pinned;
             originalMessages = msgs;
@@ -436,8 +493,20 @@ export async function prepareResponses(
         // [#1921] re-anchor fold coverage onto churned-but-same messages
         // before the #1195 snapshot, so covered ids surviving a client
         // re-serialization stay covered (src/fold-reconcile.ts).
-const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
-reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
+        const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
+        const cooperate = msgs.length >= 4096;
+        const reconcileOptions = () => {
+            let commitStoredLookup: (() => void) | undefined;
+            return {
+                mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount,
+                storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs,
+                    cooperate ? (commit) => { commitStoredLookup = commit; } : undefined),
+                storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId),
+                commitStoredLookup,
+            };
+        };
+        if (cooperate) await reconcileFoldCoverageAsync(session, msgs, reconcileOptions);
+        else reconcileFoldCoverage(session, msgs, reconcileOptions());
         if (!isCompactionTrigger) {
             noteSystemPromptFingerprint(session, responsesClientSystem, { sessionId, log });
             // #2867: the mode-independent twin — lets the ledger classify a
@@ -456,7 +525,8 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // #4528: processTurn is the largest single synchronous pass over the
         // resent history; yield before it so UI/API requests that queued during
         // this turn are served, not frozen behind the whole turn.
-        await yieldToEventLoop();
+        if (cooperate) await yieldBeforeHeavyStep();
+        else await yieldToEventLoop();
         // #5293: re-anchor the nudge growth reference after a user-aborted turn (no-op otherwise).
         absorbAbortedTurnGrowth(session, tokenCount);
         // #6531: snapshot before the kernel pass so a 4xx reject of the
@@ -471,14 +541,15 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // In-request ledger flush: the transcript up to THIS user message is
         // durable before the model call (#3397 durability-before-render) and
         // the stage-0 envelope / M2 evidence read a current ledger.
-        // snapshotMessages first: the persist build reads session.lastMessages
-        // — and it stays the RAW client resend (never the D-lane view: its
-        // synthetic acp_summary anchor is not a transcript message).
+        // Publish the raw client tail with the kernel state before a queued
+        // save can run. The D-lane view can contain synthetic summary anchors.
         snapshotMessages(session, originalMessages);
-        snapFlush = await SessionStore.flushOrSkip(session);
-        // #4528: split the kernel pass from its post-processing scan passes so
-        // each is a bounded synchronous stretch rather than one long block.
-        await yieldToEventLoop();
+        // Leave time for pending I/O before the SQLite ingest.
+        if (cooperate) await yieldBeforeHeavyStep();
+        snapFlush = await SessionStore.flushOrSkip(session, true);
+        // #4528: give I/O a turn before the post-processing scans.
+        if (cooperate) await yieldBeforeHeavyStep();
+        else await yieldToEventLoop();
         // The fold from last turn's compress has now materialized in state —
         // future usage reports are post-fold reality, drop the credit.
         session.stats.compressCreditTokens = 0;
@@ -599,8 +670,9 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                 // the transformed lane shape. A rejected turn leaves only
                 // in-memory kernel state — nothing is recorded and the retry
                 // self-heals (single-txn, idempotent).
-                const auth = resolveEgressAuthority({ session, st, sessionId, core: laneCore, log, armed });
-                const served = recordAuthorityTurn(st, sessionId, auth, projection.systemParts.join("\n\n"), log, egressBlockLedgerFor(session), armed);
+                const envelopeCreateReanchor = env !== undefined && env.cmd === "create" && pluginMode && s0.pinned !== null;
+                const auth = resolveEgressAuthority({ session, st, sessionId, core: laneCore, log, armed, reanchor: envelopeCreateReanchor });
+                const served = recordAuthorityTurn(st, sessionId, auth, projection.systemParts.join("\n\n"), log, egressBlockLedgerFor(session), armed, envDebug?.cmd === "create");
                 if (served !== null) laneCore = served;
             }
         }
@@ -749,6 +821,11 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // BEFORE the generic 503; zero kernel side effects by construction
         // (it throws before processTurn).
         if (err instanceof FoundationRejectError) throw err;
+        // Envelope fault (malformed / re-anchor): hard 400 with the
+        // x-bili-env-fault marker — the client re-sends `create`. Never
+        // the generic forward (the envelope turn has no usable legacy
+        // fallback: its authority IS the envelope).
+        if (err instanceof EnvelopeRejectError) throw err;
         // Ruling 7439-5 (C3, PR #7684): an unreadable op-log on an armed turn
         // is a HARD fail (500 + x-bili-egress: unreadable) — the generic
         // forward below would send the CLIENT'S bytes, which the ruling
@@ -891,7 +968,9 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         if (responsesPairOrigin) session.stats.lastLocalTextEstimateOrigin = responsesPairOrigin;
     }
     // #3397 durability-before-render (see prepare-anthropic.ts): rows durable NOW, before the model call.
-    getStore().ingestRowsNow(session);
+    if (originalMessages.length >= 4096) await yieldBeforeHeavyStep();
+    let readback: (() => Promise<void>) | undefined;
+    getStore().ingestRowsNow(session, (run) => { readback = run; });
     // #5874 P2-final: the in-request snapshot flush above already persisted
     // this revision; re-arm the debounce only if the session mutated since
     // (stats probes land at the next flush) or the flush never landed.
@@ -906,6 +985,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         sentBodyStr,
     );
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
+    if (readback) await readback();
     return {
         body: sentBodyStr,
         parsedBody: rebuilt,
@@ -915,7 +995,13 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         judgeBaseline,
         ...(separatorManifest !== undefined ? { separatorManifest } : {}),
         responsesProjection,
-        responseExtraHeaders: msgidModeHeaders,
+        // Plugin envelope ack (4-lane): the client anchors its NEXT turn on
+        // this ack (op_seq + element count) — unparseable/absent → re-create.
+        responseExtraHeaders: (() => {
+            const ack = envRaw !== undefined ? buildAck(sessionId) : undefined;
+            return ack !== undefined ? { ...(msgidModeHeaders ?? {}), [ENV_ACK_HEADER]: ack } : msgidModeHeaders;
+        })(),
+        envDebug,
         systemNotes: sysNotes,
         protocol: "responses",
         stream,

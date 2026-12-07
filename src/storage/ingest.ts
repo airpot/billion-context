@@ -25,6 +25,7 @@
  *  - dead_refs.ord preserves the kernel's numeric-ascending array order.
  */
 
+import { types } from "node:util";
 import type { CoreMessage, CompressionBlock } from "../../kernel/src/types.js";
 import type { BlockView } from "../session.js";
 import { refToIndex } from "../../kernel/src/refs.js";
@@ -219,7 +220,7 @@ export function planStoredMessageRow(m: CoreMessage): HandoffReplyStashRow {
         msgId: m.id,
         content: split.content,
         hash: split.hash,
-        identity: identityOfStoredContent(split.content),
+        identity: identityOfStoredContent(split.content, split.content === raw ? parsed : undefined),
         role: typeof parsed.role === "string" ? parsed.role : "assistant",
         kind: typeof parsed.contentType === "string" ? parsed.contentType : "message",
         ...(split.media.length > 0 ? { media: split.media } : {}),
@@ -249,7 +250,7 @@ export function planIngest(session: LegacySessionLike): IngestPlan {
         // #4390: the cross-save JOIN key is the POSITION-INDEPENDENT identity
         // (stored-bytes serialization minus id/wireIndex). content_hash stays
         // the byte-faithful CAS key; only the join moves to identity.
-        const identity = identityOfStoredContent(entry.content);
+        const identity = identityOfStoredContent(entry.content, entry.content === raw ? parsed : undefined);
         const key = `${m.id}\u0000${identity}`;
         const existing = seqByIdentity.get(key);
         if (existing !== undefined) return existing;
@@ -389,7 +390,7 @@ export function planIngestDelta(
             msgId: m.id,
             content: split.content,
             hash: split.hash,
-            identity: identityOfStoredContent(split.content),
+            identity: identityOfStoredContent(split.content, split.content === raw ? parsed : undefined),
             role: parsed.role,
             kind: parsed.contentType ?? "message",
             ref: byRawRef[m.id] ?? null,
@@ -442,7 +443,7 @@ export function planIngestReanchor(session: LegacySessionLike): IngestPlan | nul
             msgId: m.id,
             content: split.content,
             hash: split.hash,
-            identity: identityOfStoredContent(split.content),
+            identity: identityOfStoredContent(split.content, split.content === raw ? parsed : undefined),
             role: parsed.role,
             kind: parsed.contentType ?? "message",
             ref: byRawRef[m.id] ?? null,
@@ -454,6 +455,31 @@ export function planIngestReanchor(session: LegacySessionLike): IngestPlan | nul
     const plan = finishPlan(session, byRawRef, log, pluginSnapshotSeqs, log.map((e) => e.seq));
     plan.reanchor = true;
     return plan;
+}
+
+const largeBlockViewHashes = new WeakMap<BlockView, { text: string; count: number; hash: string }>();
+
+/** Preserve the bytes of this plan while deferring large unchanged bodies
+ *  until the store actually needs them. Only the canonical plain view is cached. */
+function planBlockView(view: BlockView): { hash: string; serialize: () => string } {
+    if (!types.isProxy(view) && Object.getPrototypeOf(view) === Object.prototype && !("toJSON" in view)) {
+        const text = Object.getOwnPropertyDescriptor(view, "text")?.value;
+        const count = Object.getOwnPropertyDescriptor(view, "count")?.value;
+        if (typeof text === "string" && text.length >= 64 * 1024 && typeof count === "number") {
+            const keys = Object.keys(view);
+            if (keys.length === 2 && keys[0] === "text" && keys[1] === "count") {
+                let json: string | undefined;
+                const serialize = () => json ??= `{"text":${JSON.stringify(text)},"count":${JSON.stringify(count)}}`;
+                const cached = largeBlockViewHashes.get(view);
+                if (cached?.text === text && Object.is(cached.count, count)) return { hash: cached.hash, serialize };
+                const hash = sha256Hex(serialize());
+                largeBlockViewHashes.set(view, { text, count, hash });
+                return { hash, serialize };
+            }
+        }
+    }
+    const json = JSON.stringify(view);
+    return { hash: sha256Hex(json), serialize: () => json };
 }
 
 /** Shared plan tail (everything except the messages log): given the same
@@ -505,8 +531,8 @@ function finishPlan(
         const views = completedViews.get(b.blockId);
         const full = views?.full ?? { text: b.summary, count: 0 };
         const one = views?.one ?? null;
-        const summaryJson = JSON.stringify(full);
-        const oneJson = one === null ? null : JSON.stringify(one);
+        const summaryView = planBlockView(full);
+        const oneView = one === null ? null : planBlockView(one);
         const covered = { effectiveMessageIds: b.effectiveMessageIds, directMessageIds: b.directMessageIds };
         let startSeq = -1;
         let endSeq = -1;
@@ -535,13 +561,11 @@ function finishPlan(
             startRef: b.startRef !== undefined ? refToIndex(b.startRef) : null,
             endRef: b.endRef !== undefined ? refToIndex(b.endRef) : null,
             tier: b.tier,
-            summary: summaryJson,
-            one: oneJson,
-            // #5744: carry the digests so ingestSession can compare against the
-            // stored row BEFORE any CAS op (putContent with a precomputed hash
-            // recomputes nothing — same bytes, same utf8, same sha256).
-            summaryHash: sha256Hex(summaryJson),
-            oneHash: oneJson === null ? null : sha256Hex(oneJson),
+            get summary() { return summaryView.serialize(); },
+            get one() { return oneView === null ? null : oneView.serialize(); },
+            // #5744: compare content addresses before materializing the views.
+            summaryHash: summaryView.hash,
+            oneHash: oneView?.hash ?? null,
             supersedesBlockId: null,
             active: b.active,
             createdAt: b.createdAt,

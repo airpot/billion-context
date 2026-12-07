@@ -14,3 +14,7 @@ plugin-lanes/
 # local tool scratch (esbuild temp redirection, see persona-fork tests)
 .esbuild-tmp/
 
+
+# python bytecode from local benchmark helpers
+__pycache__/
+*.pyc

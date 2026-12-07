@@ -76,6 +76,17 @@ export type ExternalSummaryBatchResult =
     | { status: "finished" | "cancelled" | "deadline"; results: ExternalSummaryResult[] }
     | { status: "failed"; reason: "invalid_plan"; results: [] };
 
+// Internal, single-batch observation. The fresh array prevents concurrent
+// executions of the same input from sharing a dispatch flag.
+interface DispatchObservation { attached: boolean; started: boolean }
+const dispatchObservations = new WeakMap<readonly SummaryWork[], DispatchObservation>();
+export function observeSummaryDispatch(work: readonly SummaryWork[]) {
+    const observedWork = [...work];
+    const observation: DispatchObservation = { attached: false, started: false };
+    dispatchObservations.set(observedWork, observation);
+    return { work: observedWork, observation, dispose: () => { dispatchObservations.delete(observedWork); } };
+}
+
 type AttemptResult = { kind: "value"; value: string } | { kind: "error"; detail?: string; warnedByCandidate?: boolean } | { kind: "aborted" };
 type Release = () => void;
 interface Waiter {
@@ -219,15 +230,18 @@ export class ExternalSummaryExecutor {
     }
 
     async executeBatch(work: readonly SummaryWork[], candidates: readonly SummaryCandidate[], budget: SummaryBudget, signal?: AbortSignal, options?: SummaryPoolOptions): Promise<ExternalSummaryBatchResult> {
+        const observation = dispatchObservations.get(work);
+        if (observation?.attached) throw new Error("Summary dispatch observation is single-use");
+        if (observation) observation.attached = true;
         const endScope = this.beginScope(options);
         try {
-            return await this.executeBatchInner(work, candidates, budget, signal);
+            return await this.executeBatchInner(work, candidates, budget, signal, observation);
         } finally {
             endScope();
         }
     }
 
-    private async executeBatchInner(work: readonly SummaryWork[], candidates: readonly SummaryCandidate[], budget: SummaryBudget, signal?: AbortSignal): Promise<ExternalSummaryBatchResult> {
+    private async executeBatchInner(work: readonly SummaryWork[], candidates: readonly SummaryCandidate[], budget: SummaryBudget, signal?: AbortSignal, observation?: DispatchObservation): Promise<ExternalSummaryBatchResult> {
         const results: ExternalSummaryResult[] = [];
         if (signal?.aborted) return { status: "cancelled", results };
         const limits = { ...budget };
@@ -256,7 +270,7 @@ export class ExternalSummaryExecutor {
                 if (stop.signal.aborted) return;
                 const index = nextIndex.value++;
                 if (index >= requests.length) return;
-                const result = await this.executeUntil(requests[index], targets, limits, signal, deadline);
+                const result = await this.executeUntil(requests[index], targets, limits, signal, deadline, observation);
                 completed.set(index, result);
                 if (result.status === "deadline") itemDeadline = true;
                 if (result.status === "cancelled" || result.status === "deadline") {
@@ -282,7 +296,7 @@ export class ExternalSummaryExecutor {
         return { status: "finished", results: settled };
     }
 
-    private async executeUntil(work: SummaryWork, candidates: readonly SummaryCandidate[], budget: SummaryBudget, signal?: AbortSignal, sharedDeadline?: number): Promise<ExternalSummaryResult> {
+    private async executeUntil(work: SummaryWork, candidates: readonly SummaryCandidate[], budget: SummaryBudget, signal?: AbortSignal, sharedDeadline?: number, observation?: DispatchObservation): Promise<ExternalSummaryResult> {
         const attempts: SummaryAttempt[] = [];
         if (signal?.aborted) return { status: "cancelled", attempts };
         const limits = { ...budget };
@@ -325,6 +339,9 @@ export class ExternalSummaryExecutor {
                     if (performance.now() >= deadline) cancel("batch-deadline");
                     if (performance.now() >= targetDeadline) expireTarget();
                     if (attempt.signal.aborted) throw new Error("Summary attempt cancelled before dispatch");
+                    // This marks candidate invocation, not a network request: a
+                    // candidate can still reject its input before sending HTTP.
+                    if (observation) observation.started = true;
                     return target.summarize(request, attempt.signal);
                 }).then<AttemptResult, AttemptResult>((value) => ({ kind: "value", value }), (error) => {
                     const known = summaryErrorDetail(error);

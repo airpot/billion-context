@@ -13,15 +13,51 @@ import {
     checkAppendAnchor,
     checkAppendReplay,
     envelopeGateOn,
-    envelopeLaneGuard,
     EnvelopeRejectError,
     parseEnvelope,
+    parseEnvelopeForLane,
+    stripEnvelopeField,
     type Envelope,
+    type EnvelopeLane,
 } from "../src/server/envelope.js";
 import { _resetStoreForTest, _setStoreForTest } from "../src/persist.js";
 
 const SID = "sess-env-unit";
 const entry = (id: string, role: string, text: string) => ({ id, msg: { role, content: text } });
+
+test("four lanes validate their own wire entries without changing media or signatures", () => {
+    const cases: Array<[EnvelopeLane, Record<string, unknown>]> = [
+        ["openai", { role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }] }],
+        ["anthropic", { role: "assistant", content: [{ type: "thinking", thinking: "private", signature: "signed-value" }] }],
+        ["google", { role: "model", parts: [{ text: "thought", thoughtSignature: "signed-value" }] }],
+        ["responses", { type: "function_call", name: "read", call_id: "c1", arguments: "{}" }],
+    ];
+    for (const [lane, msg] of cases) {
+        const raw = { v: 1, cmd: "create", entries: [{ id: "a1", msg }] };
+        assert.deepEqual(parseEnvelopeForLane(raw, lane, SID).entries[0]?.msg, msg);
+    }
+    for (const content of [null, {}, 1]) {
+        assert.throws(() => parseEnvelopeForLane({ v: 1, cmd: "create", entries: [{ id: "a1", msg: { role: "user", content } }] }, "anthropic", SID), EnvelopeRejectError);
+    }
+});
+
+test("private envelope fields are stripped and gate-off input is rejected", () => {
+    const previousPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    const previousEnvelope = process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE;
+    try {
+        process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+        process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "0";
+        const body: Record<string, unknown> = { model: "test", x_bili_env: {}, x_bili_system: "private" };
+        assert.throws(() => stripEnvelopeField(body, SID), EnvelopeRejectError);
+        assert.deepEqual(body, { model: "test" });
+        const systemOnly: Record<string, unknown> = { x_bili_system: "private" };
+        assert.deepEqual(stripEnvelopeField(systemOnly, SID), { envRaw: undefined, sysText: "private" });
+        assert.deepEqual(systemOnly, {});
+    } finally {
+        if (previousPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = previousPlane;
+        if (previousEnvelope === undefined) delete process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE; else process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = previousEnvelope;
+    }
+});
 
 test("parseEnvelope: create with valid entries (v5 — wire messages)", () => {
     const env = parseEnvelope({ v: 1, cmd: "create", entries: [entry("u1", "user", "hi"), entry("a1", "assistant", "yo")] }, SID);
@@ -216,43 +252,6 @@ test("buildAck: v5 element count — Path A part rows (one element msgid across 
     } finally {
         restore();
         _resetStoreForTest();
-    }
-});
-
-test("envelopeLaneGuard: x_bili_env on a non-openai lane is stripped + 400 malformed", () => {
-    const dir = mkdtempSync(join(tmpdir(), "envelope-lane-"));
-    const prevXdg = process.env.XDG_CONFIG_HOME;
-    const prevPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
-    const prevEnv = process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE;
-    process.env.XDG_CONFIG_HOME = dir;
-    try {
-        delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
-        delete process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE;
-        // gate off + present → drift 400
-        let body: Record<string, unknown> = { x_bili_env: { v: 1, cmd: "create", entries: [] } };
-        assert.throws(
-            () => envelopeLaneGuard(body, SID),
-            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_malformed" && e.message.includes("gate is off"),
-        );
-        assert.equal("x_bili_env" in body, false, "the field is stripped either way — upstream never sees it");
-        // gate on + present → non-openai-lane 400
-        process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
-        process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "1";
-        body = { x_bili_env: { v: 1, cmd: "create", entries: [] } };
-        assert.throws(
-            () => envelopeLaneGuard(body, SID),
-            (e: unknown) => e instanceof EnvelopeRejectError && e.fault === "envelope_malformed" && e.message.includes("OpenAI lane"),
-        );
-        assert.equal("x_bili_env" in body, false);
-        // absent → no-op
-        body = { model: "m" };
-        envelopeLaneGuard(body, SID);
-        assert.deepEqual(body, { model: "m" });
-    } finally {
-        if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg;
-        if (prevPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevPlane;
-        if (prevEnv === undefined) delete process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE; else process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = prevEnv;
-        rmSync(dir, { recursive: true, force: true });
     }
 });
 

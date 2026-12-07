@@ -38,8 +38,11 @@ import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-b
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { dataDirName } from "../paths.js";
-import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
+import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type ReadbackVersion, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
+import { yieldBeforeHeavyStep, yieldToEventLoop } from "../yield-loop.js";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { MessageChannel, MessagePort, receiveMessageOnPort } from "node:worker_threads";
 import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, openBackend, type StorageBackend } from "./backend.ts";
 import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
 import { sqliteCorruptionDetail } from "./sqlite-errors.ts";
@@ -141,6 +144,10 @@ function applyProvenCorruptionPolicy(
 }
 
 const VERIFY_BATCH_SIZE = 32;
+const COOPERATIVE_VERIFY_MIN_MESSAGES = 4096;
+const VERIFY_SLICE_MS = 16;
+
+export type DeferReadback = (readback: () => Promise<void>) => void;
 
 /** Bound transient CAS strings during normal cold loads, not the retained history. */
 const VIEW_READ_BATCH_SIZE = 32;
@@ -157,6 +164,8 @@ interface ResidentFields {
  *  migration-parity property, not a per-commit one. The FIRST ingest of a
  *  session always verifies (cold-path full check), then every N-th. */
 export const VERIFY_EVERY_INGESTS = 20;
+
+export const INGEST_FAILURE_ESCALATION_STEPS: readonly number[] = [100, 1000, 10000, 100000];
 
 /** #5744: wall-clock threshold for the slow-ingest warn (ms). The old
  *  request-level warn keyed on message count, which cannot separate a fast
@@ -329,6 +338,8 @@ export class UnifiedShadow {
     /** #3133: per-session ingest counters (verify sampling). Per-process
      *  only — nothing persisted, no schema change. */
     private readonly ingestCounts = new Map<string, number>();
+    /** A null value keeps a discarded sample eligible for the next save. */
+    private readonly pendingReadbacks = new Map<string, ReadbackVersion | null>();
     /** Warn-dedup key of the last logged failure — the error message itself
      *  (#5140: one warn per distinct message, no per-turn spam). #5627 makes
      *  the message victim-specific where possible, so distinct victims still
@@ -366,7 +377,7 @@ export class UnifiedShadow {
         const key = String(err);
         if (key !== this.lastWarnKey) {
             this.lastWarnKey = key;
-            loggerLog("warn", `[storage] unified sidecar ${this.dbPath ?? "backend"} failed to ingest (${this.consecutiveFailures} in a row; ${detail})${sqliteOpenFailureHint(String(err))} — the index write will be RETRIED on every subsequent save until it succeeds again (no self-disable; the JSON envelope keeps serving meanwhile)`);
+            loggerLog("warn", `[storage] unified sidecar ${this.dbPath ?? "backend"} failed to ingest (${this.consecutiveFailures} in a row; ${detail})${sqliteOpenFailureHint(String(err))} — the index write will be RETRIED on every subsequent save until it succeeds again (no self-disable; JSON envelope availability depends on configuration and session)`);
         }
         // #7156 (2026-11-21): open no longer writes — with the per-session
         // watermark prime, the FIRST write of a process happens at its first
@@ -375,6 +386,9 @@ export class UnifiedShadow {
         // cached .chk verdict skipped the rescan), say so LOUDLY and trip the
         // latch so the status surface shows the proven-corrupt state; the
         // save itself falls back to the envelope as usual (the warn above).
+        if (INGEST_FAILURE_ESCALATION_STEPS.includes(this.consecutiveFailures)) {
+            loggerLog("error", `[storage] ${this.consecutiveFailures} CONSECUTIVE ingest or verification failures on ${this.dbPath ?? "backend"} — inspect the first failure and durable storage immediately; JSON envelope availability depends on configuration and session (ingestFailures)`);
+        }
         const corruption = sqliteCorruptionDetail(err);
         if (corruption !== null) {
             integrityQuickCheckFailed = true;
@@ -386,6 +400,10 @@ export class UnifiedShadow {
      *  Sync facade methods miss; async twins carry the traffic. */
     get isAsyncBackend(): boolean {
         return this.sync === null;
+    }
+
+    get ingestFailures(): number {
+        return this.consecutiveFailures;
     }
 
     /** Honest engine label for status surfaces (sqlite keeps the raw store
@@ -636,7 +654,12 @@ export class UnifiedShadow {
      *  message log authoritatively, so the ingest uses the raw tail whenever
      *  available; both digest legs go through the same override, so parity
      *  accounting stays honest. */
-    record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore): void {
+    record(
+        record: unknown,
+        rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean },
+        liveCcr?: MessageContentStore,
+        deferReadback?: DeferReadback,
+    ): void {
         // #3931 step 3: network backend — the ingest runs on the serial
         // queue (fire-and-forget; failures are logged once per distinct message — never disabled).
         if (this.sync === null) {
@@ -698,7 +721,14 @@ export class UnifiedShadow {
             // latch releases, the delta resumes. Bounded cost (full ingest per
             // save) paid only by sessions whose views are already proven
             // divergent; healthy sessions never see it.
-            const deltaApplied = !this.driftedSessions.has(legacy.id) && this.ingestDelta(legacy, hasRawTail);
+            const count = (this.ingestCounts.get(legacy.id) ?? 0) + 1;
+            // #7574: the persisted marker only suppresses verification while the plane is on.
+            const egressOn = legacy.metadata?.egressAuthority === true && egressPlaneGateOn();
+            const sample = !egressOn && !this.skipViewVerification &&
+                ((count - 1) % VERIFY_EVERY_INGESTS === 0 || this.pendingReadbacks.has(legacy.id));
+            const readback: { version?: ReadbackVersion } | undefined = sample && deferReadback &&
+                (legacy.lastMessages?.length ?? 0) >= COOPERATIVE_VERIFY_MIN_MESSAGES ? {} : undefined;
+            const deltaApplied = !this.driftedSessions.has(legacy.id) && this.ingestDelta(legacy, hasRawTail, readback);
             if (!deltaApplied) {
                 ingestPath = "full";
                 phase = "plan-ingest";
@@ -715,8 +745,9 @@ export class UnifiedShadow {
                 // clear on its own (the incident behind #5408 sat frozen for
                 // 8h on exactly this shape).
                 const completeLog = hasRawTail || this.driftedSessions.has(legacy.id);
-                this.sync.ingestSession(plan, undefined, { completeLog });
+                this.sync.ingestSession(plan, undefined, { completeLog, readback });
             }
+            this.ingestCounts.set(legacy.id, count);
             this.stats.ingests++;
             const ingestMs = Math.round(performance.now() - tIngestStart);
             if (ingestMs > SLOW_INGEST_WARN_MS) {
@@ -740,13 +771,7 @@ export class UnifiedShadow {
             // samples. Clearing the stale latch restores the delta fast path
             // for sessions that were already on the O(rows) full-ingest path.
             phase = "verify-sample";
-            const count = (this.ingestCounts.get(legacy.id) ?? 0) + 1;
-            this.ingestCounts.set(legacy.id, count);
-            // #7574: only while the plane is switched ON. The marker is saved
-            // with the session, so after an install turns the plane off it
-            // would otherwise keep the sampled verification off and keep the
-            // delta fast path latched forever for that session.
-            if (legacy.metadata?.egressAuthority === true && egressPlaneGateOn() && this.driftedSessions.delete(legacy.id)) {
+            if (egressOn && this.driftedSessions.delete(legacy.id)) {
                 this.driftStreaks.delete(legacy.id);
                 if (this.frozenEnvelopeIds.delete(legacy.id)) {
                     this.frozenEnvelopeSince.delete(legacy.id);
@@ -758,100 +783,20 @@ export class UnifiedShadow {
             // it re-latches the known canonical≠client divergence (the #5677
             // chronic loop source). The egress probe (client bytes vs flow
             // sampled rows) is the sole verification for egress-on sessions.
-            const egressOn = legacy.metadata?.egressAuthority === true && egressPlaneGateOn();
-            if (!egressOn && !this.skipViewVerification && (count - 1) % VERIFY_EVERY_INGESTS === 0) {
+            if (sample) {
                 this.stats.verifySamples++;
-                const sessionRow = this.sync.getSessionRow(legacy.id);
-                if (!sessionRow) throw new Error(`session row missing after ingest: ${legacy.id}`);
-                const verifier = new BatchedViewVerification(legacy, sessionRow, this.sync.getRefs(legacy.id), this.sync.getDeadRefs(legacy.id), this.sync.getCcrEntries(legacy.id), this.sync.getStateFields(legacy.id), this.sync.getOrphanViews(legacy.id) ?? {});
-                for (let offset = 0; ; offset += VERIFY_BATCH_SIZE) {
-                    const rows = this.sync.getBlocks(legacy.id, { limit: VERIFY_BATCH_SIZE, offset });
-                    verifier.addBlocks(rows);
-                    if (rows.length < VERIFY_BATCH_SIZE) break;
-                }
-                for (let i = 0; i < verifier.messageSeqs.length; i += VERIFY_BATCH_SIZE) {
-                    verifier.addMessages(this.sync.getMessages(legacy.id, { seqs: verifier.messageSeqs.slice(i, i + VERIFY_BATCH_SIZE) }));
-                }
-                const verified = verifier.finish();
-                warnTailGaps(legacy.id, verified);
-                if (!verified.matches) {
-                    this.stats.verifyDrift++;
-                    // #3919: membership from BEFORE this add is the repeat
-                    // signal — two consecutive sampled drifts mean the views
-                    // are NOT converging (the watermark clear healed nothing),
-                    // which is the structural-drift signature the user needs
-                    // to distinguish from one-off external churn.
-                    const repeat = this.driftedSessions.has(legacy.id);
-                    this.driftedSessions.add(legacy.id);
-                    // #4323: count CONSECUTIVE sampled drifts — membership alone
-                    // caps at "repeat yes/no" and cannot distinguish 3+ samples.
-                    // N in a row marks a STRUCTURAL divergence: the watermark
-                    // clear healed nothing. Note the drift can be a single-
-                    // instance artifact (#4392 — digest shape), not only the
-                    // multi-writer #394 case; escalate ONCE at the threshold
-                    // with a loud WARN naming both sides' fold counts, then
-                    // freeze THIS process's envelope writes for the session so
-                    // the ping-pong stops churning the file copy (persist.ts
-                    // consults envelopeFrozen on every save route; the unified
-                    // store keeps receiving every save either way).
-                    const streak = (this.driftStreaks.get(legacy.id) ?? 0) + 1;
-                    this.driftStreaks.set(legacy.id, streak);
-                    // #3919: the digest says WHICH bytes disagree but not WHERE —
-                    // append the field-level diagnosis (diverged dimensions +
-                    // first divergent tail slot, fingerprints only, never body
-                    // text) so one log line is enough to classify the trigger.
-                    // The line prefix stays byte-identical for existing greps.
-                    // #5408: computed BEFORE the escalation so the ESCALATED
-                    // warn carries it too — that line is the one operators see
-                    // when they grep for the freeze, and "diverged: state"
-                    // without the sub-key drill-down left #5408 undiagnosable.
-                    let diagnosis = "";
-                    try {
-                        diagnosis = formatDriftDiagnostics(verified.diagnostics);
-                    } catch {
-                        // diagnostics must never break the heal path
-                    }
-                    if (streak === DRIFT_ESCALATE_STREAK) {
-                        this.frozenEnvelopeIds.add(legacy.id);
-                        // #5408: stamp WHEN this process froze the writes — the
-                        // skip-save logs and the status wire surface the age.
-                        this.frozenEnvelopeSince.set(legacy.id, Date.now());
-                        let sides = "";
-                        try {
-                            const envBlocks = legacy.state.blocks.filter((b) => b.active).length;
-                            const idxBlocks = verified.activeBlocks;
-                            sides = ` [envelope ${envBlocks} active block(s) vs index ${idxBlocks}]`;
-                        } catch {
-                            // counts must never break the heal path
-                        }
-                        loggerLog("warn", `[storage] DIGEST DRIFT ESCALATED for ${legacy.id}: ${streak} consecutive sampled drifts — the views have stopped converging${sides}${diagnosis}. Both legs are built in THIS process, so a persistent gap is a digest-shape mismatch first (field only one leg builds, ordering — #4392) and only then a writer: known producers are a second bili instance sharing one sessions dir (#394 anti-pattern; second-instance detection: #4177), or ONE host re-writing history slots below the ingest watermark on every save (the delta fast path skips them by design, so the sampled backstop cannot converge against a repeating trigger — #4614). Freezing THIS process's JSON envelope writes for the session until a clean sample re-admits it — the unified store keeps receiving every save (#4323)`);
-                    }
-                    // Panels consume {disabled, lastError} — make the sampled
-                    // degradation visible there, not just in the counter/log.
-                    this.stats.lastError = `digest drift for ${legacy.id}: unified replay != legacy load view`;
-                    // #3166 review: the backstop must heal, not only report —
-                    // the watermark still vouches for a prefix the digest just
-                    // proved stale (e.g. an envelope re-render or interior
-                    // rewrite below the boundary), and every same-length save
-                    // would re-take the unverified empty delta against it.
-                    // Drop the watermark so the next save re-points every
-                    // tail slot through the exact full path (divergence
-                    // window bounded to ≤ VERIFY_EVERY_INGESTS saves).
-                    this.sync.clearIngestWatermark(legacy.id);
-                    loggerLog("error", `[storage] unified shadow DIGEST DRIFT for ${legacy.id}: unified replay != legacy load view${repeat ? " (repeat: consecutive sampled drift — the views are not converging)" : ""}${diagnosis} — dropped the ingest watermark, the next save re-ingests the full tail`);
+                const store = this.sync;
+                const snapshot = readback?.version && deferReadback ? sealVerificationView(legacy) : undefined;
+                if (snapshot && readback?.version && deferReadback) {
+                    const version = readback.version;
+                    const id = legacy.id;
+                    this.pendingReadbacks.set(id, version);
+                    deferReadback(() => this.verifyCommittedView(store, id, snapshot, version));
                 } else {
-                    this.stats.verifyOk++;
-                    // #3135 ④/#3818: a clean sample re-admits the session to
-                    // index-first reads (the watermark re-verify path above
-                    // proved the views converged again).
-                    this.driftedSessions.delete(legacy.id);
-                    // #4323: convergence also ends the streak and unfreezes
-                    // this process's envelope writes for the session.
-                    this.driftStreaks.delete(legacy.id);
-                    if (this.frozenEnvelopeIds.delete(legacy.id)) {
-                        this.frozenEnvelopeSince.delete(legacy.id);
-                        loggerLog("info", `[storage] drift resolved for ${legacy.id}: clean sample re-admits the session — envelope writes resume (#4323)`);
-                    }
+                    if (this.pendingReadbacks.has(legacy.id)) this.pendingReadbacks.set(legacy.id, null);
+                    const verified = store.readSnapshot(() => completeVerification(this.verifyView(store, legacy)));
+                    if (!verified.matches) store.clearIngestWatermark(legacy.id);
+                    this.publishVerification(legacy.id, legacy.state.blocks.filter((b) => b.active).length, verified);
                 }
             }
             this.consecutiveFailures = 0;
@@ -860,12 +805,161 @@ export class UnifiedShadow {
         }
     }
 
+    private *verifyView(store: UnifiedStore, legacy: LegacySessionLike): Generator<void, ViewVerification> {
+        const sessionRow = store.getSessionRow(legacy.id);
+        if (!sessionRow) throw new Error(`session row missing after ingest: ${legacy.id}`);
+        yield;
+        const verifier = new BatchedViewVerification(legacy, sessionRow, store.getRefs(legacy.id), store.getDeadRefs(legacy.id), store.getCcrEntries(legacy.id), store.getStateFields(legacy.id), store.getOrphanViews(legacy.id) ?? {});
+        yield;
+        for (let offset = 0; ; offset += VERIFY_BATCH_SIZE) {
+            const rows = store.getBlocks(legacy.id, { limit: VERIFY_BATCH_SIZE, offset });
+            verifier.addBlocks(rows);
+            yield;
+            if (rows.length < VERIFY_BATCH_SIZE) break;
+        }
+        for (let i = 0; i < verifier.messageSeqs.length; i += VERIFY_BATCH_SIZE) {
+            verifier.addMessages(store.getMessages(legacy.id, { seqs: verifier.messageSeqs.slice(i, i + VERIFY_BATCH_SIZE) }));
+            yield;
+        }
+        return yield* verifier.finishSteps();
+    }
+
+    private async verifyCommittedView(store: UnifiedStore, id: string, snapshot: MessagePort | LegacySessionLike, version: ReadbackVersion): Promise<void> {
+        try {
+            await yieldBeforeHeavyStep();
+            if (this.pendingReadbacks.get(id) !== version) return;
+            let expected: LegacySessionLike;
+            if (snapshot instanceof MessagePort) {
+                const received = receiveMessageOnPort(snapshot);
+                snapshot.close();
+                if (!received) throw new Error(`committed verification snapshot unavailable for ${id}`);
+                expected = received.message as LegacySessionLike;
+            } else {
+                expected = snapshot;
+            }
+            await yieldBeforeHeavyStep();
+            if (this.pendingReadbacks.get(id) !== version) return;
+            const verified = await store.readSnapshotAsync(async (reader) => {
+                const steps = this.verifyView(reader, expected);
+                let deadline = performance.now() + VERIFY_SLICE_MS;
+                for (let step = steps.next(); ; step = steps.next()) {
+                    if (step.done) return step.value;
+                    if (performance.now() >= deadline) {
+                        await yieldToEventLoop();
+                        if (this.pendingReadbacks.get(id) !== version) return undefined;
+                        deadline = performance.now() + VERIFY_SLICE_MS;
+                    }
+                }
+            });
+            if (!verified || this.pendingReadbacks.get(id) !== version) return;
+            // A clean sample on an already healthy session only contributes
+            // a statistic about the snapshot. Repair and re-admission require
+            // the exact writer generation to still be current.
+            const changesTrust = !verified.matches || this.driftedSessions.has(id) ||
+                this.driftStreaks.has(id) || this.frozenEnvelopeIds.has(id);
+            if (changesTrust && !store.acceptReadback(id, version, verified.matches)) {
+                this.pendingReadbacks.set(id, null);
+                return;
+            }
+            this.publishVerification(id, expected.state.blocks.filter((b) => b.active).length, verified);
+        } catch (err) {
+            if (this.pendingReadbacks.get(id) !== version) return;
+            this.pendingReadbacks.set(id, null);
+            this.noteIngestFailure(err, "verify-sample", id);
+        } finally {
+            if (snapshot instanceof MessagePort) snapshot.close();
+        }
+    }
+
+    private publishVerification(id: string, expectedActiveBlocks: number, verified: ViewVerification): void {
+        this.pendingReadbacks.delete(id);
+        warnTailGaps(id, verified);
+        if (!verified.matches) {
+            this.stats.verifyDrift++;
+            // #3919: membership from BEFORE this add is the repeat
+            // signal — two consecutive sampled drifts mean the views
+            // are NOT converging (the watermark clear healed nothing),
+            // which is the structural-drift signature the user needs
+            // to distinguish from one-off external churn.
+            const repeat = this.driftedSessions.has(id);
+            this.driftedSessions.add(id);
+            // #4323: count CONSECUTIVE sampled drifts — membership alone
+            // caps at "repeat yes/no" and cannot distinguish 3+ samples.
+            // N in a row marks a STRUCTURAL divergence: the watermark
+            // clear healed nothing. Note the drift can be a single-
+            // instance artifact (#4392 — digest shape), not only the
+            // multi-writer #394 case; escalate ONCE at the threshold
+            // with a loud WARN naming both sides' fold counts, then
+            // freeze THIS process's envelope writes for the session so
+            // the ping-pong stops churning the file copy (persist.ts
+            // consults envelopeFrozen on every save route; the unified
+            // store keeps receiving every save either way).
+            const streak = (this.driftStreaks.get(id) ?? 0) + 1;
+            this.driftStreaks.set(id, streak);
+            // #3919: the digest says WHICH bytes disagree but not WHERE —
+            // append the field-level diagnosis (diverged dimensions +
+            // first divergent tail slot, fingerprints only, never body
+            // text) so one log line is enough to classify the trigger.
+            // The line prefix stays byte-identical for existing greps.
+            // #5408: computed BEFORE the escalation so the ESCALATED
+            // warn carries it too — that line is the one operators see
+            // when they grep for the freeze, and "diverged: state"
+            // without the sub-key drill-down left #5408 undiagnosable.
+            let diagnosis = "";
+            try {
+                diagnosis = formatDriftDiagnostics(verified.diagnostics);
+            } catch {
+                // diagnostics must never break the heal path
+            }
+            if (streak === DRIFT_ESCALATE_STREAK) {
+                this.frozenEnvelopeIds.add(id);
+                // #5408: stamp WHEN this process froze the writes — the
+                // skip-save logs and the status wire surface the age.
+                this.frozenEnvelopeSince.set(id, Date.now());
+                let sides = "";
+                try {
+                    const envBlocks = expectedActiveBlocks;
+                    const idxBlocks = verified.activeBlocks;
+                    sides = ` [envelope ${envBlocks} active block(s) vs index ${idxBlocks}]`;
+                } catch {
+                    // counts must never break the heal path
+                }
+                loggerLog("warn", `[storage] DIGEST DRIFT ESCALATED for ${id}: ${streak} consecutive sampled drifts — the views have stopped converging${sides}${diagnosis}. Both legs are built in THIS process, so a persistent gap is a digest-shape mismatch first (field only one leg builds, ordering — #4392) and only then a writer: known producers are a second bili instance sharing one sessions dir (#394 anti-pattern; second-instance detection: #4177), or ONE host re-writing history slots below the ingest watermark on every save (the delta fast path skips them by design, so the sampled backstop cannot converge against a repeating trigger — #4614). Freezing THIS process's JSON envelope writes for the session until a clean sample re-admits it — the unified store keeps receiving every save (#4323)`);
+            }
+            // Panels consume {disabled, lastError} — make the sampled
+            // degradation visible there, not just in the counter/log.
+            this.stats.lastError = `digest drift for ${id}: unified replay != legacy load view`;
+            // #3166 review: the backstop must heal, not only report —
+            // the watermark still vouches for a prefix the digest just
+            // proved stale (e.g. an envelope re-render or interior
+            // rewrite below the boundary), and every same-length save
+            // would re-take the unverified empty delta against it.
+            // Drop the watermark so the next save re-points every
+            // tail slot through the exact full path (divergence
+            // window bounded to ≤ VERIFY_EVERY_INGESTS saves).
+            loggerLog("error", `[storage] unified shadow DIGEST DRIFT for ${id}: unified replay != legacy load view${repeat ? " (repeat: consecutive sampled drift — the views are not converging)" : ""}${diagnosis} — dropped the ingest watermark, the next save re-ingests the full tail`);
+        } else {
+            this.stats.verifyOk++;
+            // #3135 ④/#3818: a clean sample re-admits the session to
+            // index-first reads (the watermark re-verify path above
+            // proved the views converged again).
+            this.driftedSessions.delete(id);
+            // #4323: convergence also ends the streak and unfreezes
+            // this process's envelope writes for the session.
+            this.driftStreaks.delete(id);
+            if (this.frozenEnvelopeIds.delete(id)) {
+                this.frozenEnvelopeSince.delete(id);
+                loggerLog("info", `[storage] drift resolved for ${id}: clean sample re-admits the session — envelope writes resume (#4323)`);
+            }
+        }
+    }
+
     /** #3133 delta ingest attempt for one record's legacy view — returns
      *  true when the O(new-messages) fast path committed. Every doubt
      *  routes to `false` (→ the caller's full ingest); failures here must
      *  never throw into record(), whose catch counts toward disabling the
      *  shadow — a watermark hiccup is not a storage health problem. */
-    private ingestDelta(legacy: LegacySessionLike, hasRawTail: boolean): boolean {
+    private ingestDelta(legacy: LegacySessionLike, hasRawTail: boolean, readback?: { version?: ReadbackVersion }): boolean {
         if (this.sync === null) return false;
         try {
             // #3285 (2026-11-21 per-session): prime THIS session's trust
@@ -899,7 +993,7 @@ export class UnifiedShadow {
                     boundaryMsgId: boundary.msgId,
                     boundaryHash: boundary.contentHash,
                     trustedTailSeqs: mark.tailSeqs,
-                });
+                }, { readback });
                 if (applied) this.stats.deltaIngests++;
                 return applied;
             }
@@ -912,7 +1006,7 @@ export class UnifiedShadow {
             if (!hasRawTail) {
                 const rp = planIngestReanchor(legacy);
                 if (rp) {
-                    const applied = this.sync.ingestSession(rp, undefined, undefined, { trustedTailSeqs: mark.tailSeqs });
+                    const applied = this.sync.ingestSession(rp, undefined, { readback }, { trustedTailSeqs: mark.tailSeqs });
                     if (applied) this.stats.deltaIngests++;
                     return applied;
                 }
@@ -1100,6 +1194,7 @@ export class UnifiedShadow {
     remove(id: string): void {
         if (this.sync === null) return;
         this.ingestCounts.delete(id);
+        this.pendingReadbacks.delete(id);
         this.driftStreaks.delete(id);
         this.frozenEnvelopeIds.delete(id);
         this.frozenEnvelopeSince.delete(id);
@@ -1515,22 +1610,41 @@ export class UnifiedShadow {
      *  full ingest, #3133 sampled verify + drift latch). Serialized by the
      *  shadow queue; failures feed the same per-message warn — nothing disables (#2432-era breaker removed 2026-10-30). */
     private enqueueAsyncRecord(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore): void {
+        let phase = "legacy-load";
+        let sessionId: string | undefined;
+        let prepared: { legacy: LegacySessionLike; hasRawTail: boolean } | undefined;
+        let failure: { error: unknown; phase: string; sessionId?: string } | undefined;
+        try {
+            // The production adapter scrubs separator IDs on its input blocks.
+            // Isolate those objects so capture cannot mutate the live session.
+            const source = record as { state?: { blocks?: unknown } } | null;
+            const state = source?.state;
+            const isolated = state && Array.isArray(state.blocks)
+                ? { ...source, state: { ...state, blocks: state.blocks.map((block: unknown) => block && typeof block === "object" ? { ...block } : block) } }
+                : record;
+            const loaded = this.legacyLoad(isolated);
+            if (loaded) {
+                sessionId = loaded.id;
+                const hasRawTail = !!rawTail && rawTail.lastMessages.length > 0;
+                let legacy = hasRawTail ? { ...loaded, lastMessages: rawTail!.lastMessages, lastMessagesFolded: rawTail!.lastMessagesFolded === true } : loaded;
+                if (liveCcr) legacy = { ...legacy, contentStore: liveCcr };
+                // Materialize lazy metadata and CCR proxies before the clone.
+                phase = "snapshot";
+                legacy = structuredClone({ ...legacy, metadata: { ...legacy.metadata }, contentStore: legacy.contentStore ? { ...legacy.contentStore } : undefined });
+                prepared = { legacy, hasRawTail };
+            }
+        } catch (error) {
+            failure = { error, phase, sessionId };
+        }
         void this.enqueue(async () => {
-            // #5627: same failing-stage forensics as the sync record() above.
-            let phase = "legacy-load";
-            let sessionId: string | undefined;
+            if (failure) {
+                this.noteIngestFailure(failure.error, failure.phase, failure.sessionId);
+                return;
+            }
+            if (!prepared) return;
+            const { legacy, hasRawTail } = prepared;
             try {
                 const backend = this.backend!;
-                const loaded0 = this.legacyLoad(record);
-                if (!loaded0) return;
-                sessionId = loaded0.id;
-                let legacy = loaded0;
-                let hasRawTail = false;
-                if (rawTail && rawTail.lastMessages.length > 0) {
-                    hasRawTail = true;
-                    legacy = { ...legacy, lastMessages: rawTail.lastMessages, lastMessagesFolded: rawTail.lastMessagesFolded === true };
-                }
-                if (liveCcr) legacy = { ...legacy, contentStore: liveCcr };
                 // #4216/#4242: orphan shape rides the plan journal — normal
                 // ingest (the async twin of the sync fix); no freeze.
                 // #3133 watermark delta.
@@ -1881,6 +1995,10 @@ function shadowDigest(view: unknown): string {
     return canonicalDigest(view);
 }
 
+function sameStoredBlock(expected: unknown, stored: unknown): boolean {
+    return isDeepStrictEqual(expected, stored) || shadowDigest(expected) === shadowDigest(stored);
+}
+
 interface DriftSlotFingerprint {
     id: string;
     role: string;
@@ -1899,16 +2017,50 @@ interface DriftDiagnostics {
     tailSlot?: { index: number; expect: DriftSlotFingerprint; got: DriftSlotFingerprint; /** #5677: top-level field names whose values disagree (names only). */ fields?: string[] };
 }
 
-/** Compare the replay by component, retaining only message fingerprints across batches. */
+interface ViewVerification {
+    matches: boolean;
+    activeBlocks: number;
+    tailGaps: number;
+    diagnostics: DriftDiagnostics;
+}
+
+function completeVerification(steps: Generator<void, ViewVerification>): ViewVerification {
+    for (let step = steps.next(); ; step = steps.next()) {
+        if (step.done) return step.value;
+    }
+}
+
+function sealVerificationView(view: LegacySessionLike): MessagePort | LegacySessionLike | undefined {
+    let channel: MessageChannel | undefined;
+    try {
+        // Materialize the lazy CCR proxy before capturing the committed input.
+        const contentStore = view.contentStore ? { ...view.contentStore } : undefined;
+        const expected = { ...view, contentStore };
+        if (process.versions.bun) return structuredClone(expected);
+        // postMessage captures the same structured clone synchronously. Decode it
+        // in a later I/O window, before opening the read transaction.
+        channel = new MessageChannel();
+        channel.port2.unref();
+        channel.port1.postMessage(expected);
+        return channel.port2;
+    } catch {
+        channel?.port2.close();
+        // Views containing non-cloneable values can still be checked inline.
+        return undefined;
+    } finally {
+        channel?.port1.close();
+    }
+}
+
+/** Compare the replay by component, computing message fingerprints on demand. */
 class BatchedViewVerification {
     readonly messageSeqs: number[];
     private readonly tail: { tailSeqs: number[] | null; pluginSnapshotSeqs: number[] | null };
     private readonly remainingContents: LegacySessionLike["blockContents"];
     private readonly orphans: LegacySessionLike["blockContents"];
-    // #5677: the parsed row rides along with its signature so the FIRST
-    // divergent slot can be field-diffed without re-reading the store; the
-    // verifier is per-sample and short-lived, so the extra retention is bounded.
-    private readonly messages = new Map<number, { sig: ReturnType<typeof messageSignature>; raw: unknown }>();
+    // #5677: retain the parsed row for field diagnostics and cache its
+    // signature only if a comparison needs normalization.
+    private readonly messages = new Map<number, { raw: unknown; sig?: ReturnType<typeof messageSignature> }>();
     private readonly keys = new Set<string>();
     private headerDiag: DriftDiagnostics | null = null;
     private drift = false;
@@ -1932,7 +2084,7 @@ class BatchedViewVerification {
         });
         const expect = withoutBulk(legacy);
         const got = withoutBulk(header);
-        if (shadowDigest(expect) !== shadowDigest(got)) {
+        if (!sameStoredBlock(expect, got)) {
             this.drift = true;
             try {
                 const diag = describeViewDivergence(expect, got);
@@ -1950,7 +2102,8 @@ class BatchedViewVerification {
         for (const row of rows) {
             const payload = JSON.parse(row.payloadJson);
             if (payload?.active === true) this.activeBlocks++;
-            if (this.blockCount >= this.legacy.state.blocks.length || shadowDigest(payload) !== shadowDigest(this.legacy.state.blocks[this.blockCount])) this.changed("state");
+            const expected = this.legacy.state.blocks[this.blockCount];
+            if (this.blockCount >= this.legacy.state.blocks.length || !sameStoredBlock(expected, payload)) this.changed("state");
             this.blockCount++;
             this.compareContents(row.blockId, { one: row.one === null ? null : JSON.parse(row.one), full: JSON.parse(row.summary) });
             // A current block wins over an identically named journal entry.
@@ -1959,10 +2112,7 @@ class BatchedViewVerification {
     }
 
     addMessages(rows: MessageRow[]): void {
-        for (const row of rows) {
-            const raw = JSON.parse(row.content);
-            this.messages.set(row.seq, { sig: messageSignature(raw), raw });
-        }
+        for (const row of rows) this.messages.set(row.seq, { raw: JSON.parse(row.content) });
     }
 
     private changed(key: string): void {
@@ -1971,11 +2121,11 @@ class BatchedViewVerification {
     }
 
     private compareContents(id: string, view: unknown): void {
-        if (!this.remainingContents.has(id) || shadowDigest(this.remainingContents.get(id)) !== shadowDigest(view)) this.changed("blockContents");
+        if (!this.remainingContents.has(id) || !sameStoredBlock(this.remainingContents.get(id), view)) this.changed("blockContents");
         this.remainingContents.delete(id);
     }
 
-    private compareMessages(key: "lastMessages" | "pluginSnapshot", seqs: number[] | null): void {
+    private *compareMessages(key: "lastMessages" | "pluginSnapshot", seqs: number[] | null): Generator<void> {
         // The two legs intentionally hold different SLICES of the same log. The rows are
         // the raw tail interned at save time (`tailSeqs`, oldest-first, the whole resident
         // window); the envelope carries only `boundedFoldedSnapshot`, which prunes from the
@@ -2001,6 +2151,7 @@ class BatchedViewVerification {
         const offset = expected === undefined ? 0 : Math.max(0, tailLen - expected.length);
         let index = 0;
         for (const seq of seqs ?? []) {
+            if (index > 0 && index % VERIFY_BATCH_SIZE === 0) yield;
             const rec = this.messages.get(seq);
             if (!rec) {
                 // A recorded tail pointer with no row: the table leg is shorter than the tail
@@ -2014,14 +2165,20 @@ class BatchedViewVerification {
                 continue;
             }
             const wantIndex = index - offset;
-            const want = expected !== undefined && wantIndex >= 0 && wantIndex < expected.length ? messageSignature(expected[wantIndex]) : undefined;
-            if (want !== undefined && want.digest !== rec.sig.digest) {
-                this.changed(key);
-                if (key === "lastMessages" && expected && !this.tailSlot) {
-                    const fields = diffFieldNames(expected[wantIndex], rec.raw);
-                    this.tailSlot = fields === undefined
-                        ? { index, expect: want.slot, got: rec.sig.slot }
-                        : { index, expect: want.slot, got: rec.sig.slot, fields };
+            if (expected !== undefined && wantIndex >= 0 && wantIndex < expected.length) {
+                const message = expected[wantIndex];
+                if (!isDeepStrictEqual(message, rec.raw)) {
+                    const want = messageSignature(message);
+                    const got = rec.sig ??= messageSignature(rec.raw);
+                    if (want.digest !== got.digest) {
+                        this.changed(key);
+                        if (key === "lastMessages" && !this.tailSlot) {
+                            const fields = diffFieldNames(message, rec.raw);
+                            this.tailSlot = fields === undefined
+                                ? { index, expect: want.slot, got: got.slot }
+                                : { index, expect: want.slot, got: got.slot, fields };
+                        }
+                    }
                 }
             }
             index++;
@@ -2034,7 +2191,11 @@ class BatchedViewVerification {
         }
     }
 
-    finish(): { matches: boolean; activeBlocks: number; tailGaps: number; diagnostics: DriftDiagnostics } {
+    finish(): ViewVerification {
+        return completeVerification(this.finishSteps());
+    }
+
+    *finishSteps(): Generator<void, ViewVerification> {
         if (this.blockCount !== this.legacy.state.blocks.length) this.changed("state");
         for (const [id, view] of this.orphans) this.compareContents(id, view);
         if (this.remainingContents.size > 0) this.changed("blockContents");
@@ -2047,8 +2208,8 @@ class BatchedViewVerification {
         // onto the O(rows) full-ingest path (observed: 'diverged:
         // lastMessages' → chronic slow full ingests). Marked sessions skip
         // ONLY this dimension; every other check still runs.
-        if (!this.skipLastMessages) this.compareMessages("lastMessages", this.tail.tailSeqs);
-        this.compareMessages("pluginSnapshot", this.tail.pluginSnapshotSeqs);
+        if (!this.skipLastMessages) yield* this.compareMessages("lastMessages", this.tail.tailSeqs);
+        yield* this.compareMessages("pluginSnapshot", this.tail.pluginSnapshotSeqs);
         const diagnostics: DriftDiagnostics = { keys: [...this.keys].sort() };
         if (this.headerDiag?.stateKeys) diagnostics.stateKeys = this.headerDiag.stateKeys;
         if (this.tailSlot) diagnostics.tailSlot = this.tailSlot;

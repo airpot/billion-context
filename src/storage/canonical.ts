@@ -109,6 +109,10 @@ export function canonicalDigest(value: unknown): string {
         }
     }
     function writeString(text: string): void {
+        if (text.length <= chunkSize) {
+            write(JSON.stringify(text));
+            return;
+        }
         write('"');
         for (let start = 0; start < text.length;) {
             let end = Math.min(start + chunkSize, text.length);

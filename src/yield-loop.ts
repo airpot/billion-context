@@ -9,3 +9,25 @@
 export function yieldToEventLoop(): Promise<void> {
     return new Promise<void>((resolve) => setImmediate(resolve));
 }
+
+const waitingHeavySteps: Array<() => void> = [];
+let heavyStepScheduled = false;
+
+function allowHeavyStep(): void {
+    waitingHeavySteps.shift()?.();
+    // Resuming every waiter from one check phase would put all their heavy
+    // steps back to back. Start the I/O window after the resumed work runs.
+    setImmediate(() => {
+        if (waitingHeavySteps.length > 0) setTimeout(allowHeavyStep, 5);
+        else heavyStepScheduled = false;
+    });
+}
+
+export function yieldBeforeHeavyStep(): Promise<void> {
+    return new Promise<void>((resolve) => {
+        waitingHeavySteps.push(resolve);
+        if (heavyStepScheduled) return;
+        heavyStepScheduled = true;
+        setImmediate(allowHeavyStep);
+    });
+}

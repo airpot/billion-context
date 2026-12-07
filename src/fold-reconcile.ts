@@ -142,6 +142,7 @@ import { dshNativeCompactionWitness, recordConflict } from "./conflict-watch.js"
 import { dshCarrierRawMarkers, oneShotCarrierPaths } from "./durable-message-guards.js";
 import { log as loggerLog } from "./logger.js";
 import { foldFastResendDelta, foldMaxOrder } from "./knobs.js";
+import { yieldToEventLoop } from "./yield-loop.js";
 
 type FoldReconcileMode = "off" | "warn" | "repair";
 
@@ -1001,6 +1002,19 @@ export function planReconciliation(
      *  multi-channel alignment (the O(full-history) tax of #5139). */
     expectedAbsent?: ReadonlySet<string>,
 ): ReconciliationPlan {
+    return finishReconciliation(planReconciliationSteps(oldOrder, anchors, msgs, covered, positions, expectedAbsent));
+}
+
+function finishReconciliation<T>(steps: Generator<void, T, void>): T {
+    let step = steps.next();
+    while (!step.done) step = steps.next();
+    return step.value;
+}
+
+function* planReconciliationSteps(
+    oldOrder: string[], anchors: Record<string, FoldAnchor>, msgs: CoreMessage[], covered: Set<string>,
+    positions?: { ids: string[]; canon: string[] }, expectedAbsent?: ReadonlySet<string>, shouldYield?: () => boolean,
+): Generator<void, ReconciliationPlan, void> {
     const plan: ReconciliationPlan = { claims: new Map(), byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, unmatched: [], idRewriteSuspects: 0, newOrder: [], nextCanon: undefined, resyncs: 0, byShape: 0, absentEverywhere: [], nearDupResidual: [] };
     // #2480: the positional copy is built on EVERY pass, so the first pass
     // after an upgrade establishes it and every later drift is
@@ -1031,6 +1045,7 @@ export function planReconciliation(
     const newOrder: string[] = [];
     const byId = new Map<string, CoreMessage>();
     for (const m of msgs) {
+        if (shouldYield?.()) yield;
         if (m.id === undefined) continue;
         const i = newOrder.length;
         newOrder.push(m.id);
@@ -1843,6 +1858,42 @@ export interface ReconcileOptions {
  *  #1195 pre-turn snapshot (so the snapshot reflects reanchored ids and the
  *  drift WARN only reports the honest residual). */
 export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opts: ReconcileOptions = {}): FoldReconcileResult {
+    return finishReconciliation(reconcileFoldCoverageSteps(session, msgs, opts));
+}
+
+/** The caller holds the session lock while the long first-pass scans share the event loop. */
+export async function reconcileFoldCoverageAsync(
+    session: Session, msgs: CoreMessage[], prepare: () => ReconcileOptions & { commitStoredLookup?: () => void },
+): Promise<FoldReconcileResult> {
+    const state = session.state;
+    const metadata = session.metadata;
+    const revision = session.revisionEpoch;
+    const opts = prepare();
+    let started = performance.now();
+    let visited = 0;
+    const shouldYield = () => ++visited % 32 === 0 && performance.now() - started >= 20;
+    const steps = reconcileFoldCoverageSteps(session, msgs, opts, shouldYield);
+    let step = steps.next();
+    while (!step.done) {
+        await yieldToEventLoop();
+        // A pending save can adopt newer disk state outside the session lock.
+        // Re-read its evidence and finish in one pass if a replacement landed.
+        if (session.state !== state || session.metadata !== metadata || session.revisionEpoch !== revision) {
+            const fresh = prepare();
+            const result = reconcileFoldCoverage(session, msgs, fresh);
+            fresh.commitStoredLookup?.();
+            return result;
+        }
+        started = performance.now();
+        step = steps.next();
+    }
+    opts.commitStoredLookup?.();
+    return step.value;
+}
+
+function* reconcileFoldCoverageSteps(
+    session: Session, msgs: CoreMessage[], opts: ReconcileOptions, shouldYield?: () => boolean,
+): Generator<void, FoldReconcileResult, void> {
     const mode = opts.mode ?? resolveFoldReconcileMode(process.env);
     if (mode === "off") {
         resetFoldDriftState(session);
@@ -1933,7 +1984,8 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     // (restoring the missing.length===0 early exit), the coverage
     // denominators and the destroy streak. NO claim logic is touched —
     // snapshots retain their original ids (truncationExplained retention).
-    const expected = (session.metadata[METADATA_EXPECTED_REBASE] as Record<string, string> | undefined) ?? {};
+    const savedExpected = (session.metadata[METADATA_EXPECTED_REBASE] as Record<string, string> | undefined) ?? {};
+    const expected = shouldYield ? { ...savedExpected } : savedExpected;
     // Channel 1 — first sight: brand-new inbound ids matching the lane's
     // carrier signatures are marked BEFORE they can be folded and retired.
     // New ids only (anchored ids were judged on an earlier pass); a lane
@@ -1981,8 +2033,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             && positions.ids.length === oldOrder.length
             && msgs.length > oldOrder.length) {
         const wireIds: string[] = [];
-        const wireById = new Map<string, CoreMessage>();
-        for (const m of msgs) if (m.id !== undefined) { wireIds.push(m.id); wireById.set(m.id, m); }
+        for (const m of msgs) if (m.id !== undefined) wireIds.push(m.id);
         const lastId = oldOrder[oldOrder.length - 1];
         let appended = -1;
         const scanMax = Math.min(FAST_RESEND_MAX_DELTA, wireIds.length - 1);
@@ -1998,9 +2049,11 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         }
         if (clean) {
             const absent: string[] = [];
-            for (const id of covered) if (!wireById.has(id)) absent.push(String(id));
+            for (const id of covered) if (!byId.has(id)) absent.push(String(id));
             absent.sort();
             const prior = session.metadata[METADATA_ABSENT_COVERED] as unknown;
+            // A fresh full pass omits an empty memo. Keep the fallback because
+            // the ID window cannot prove unchanged content or tool pairing.
             if (!Array.isArray(prior) || prior.length !== absent.length) clean = false;
             else {
                 for (let i = 0; i < absent.length; i++) {
@@ -2013,7 +2066,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             let nextIds = oldOrder.slice(appended);
             let nextCanon = positions.canon.slice(appended);
             for (let i = wireIds.length - appended; i < wireIds.length; i++) {
-                const m = wireById.get(wireIds[i]);
+                const m = byId.get(wireIds[i]);
                 if (m === undefined) { clean = false; break; }
                 nextIds.push(wireIds[i]);
                 nextCanon.push(positionalFingerprint(m));
@@ -2038,7 +2091,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         }
     }
 
-    const plan = planReconciliation(oldOrder, anchors, msgs, covered, positions, new Set(Object.keys(expected)));
+    const plan = yield* planReconciliationSteps(oldOrder, anchors, msgs, covered, positions, new Set(Object.keys(expected)), shouldYield);
     if (plan.pass0Desync) {
         loggerLog("warn", `[fold-reconcile] Pass 0 disabled: stored positional copy desynced from order backbone (session=${session.id}, copyIds=${positions?.ids.length ?? -1}, backbone=${oldOrder.length})`);
     }
@@ -2067,7 +2120,8 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     // form — so NO flank requirement (contiguous rewritten families would
     // deadlock flanks). A user swapping one image cell for text at the same
     // index also qualifies: benign either way (info vs warn; no claim logic).
-    let offloadPending = (session.metadata[METADATA_OFFLOAD_PENDING] as Record<string, number> | undefined) ?? {};
+    const savedPending = (session.metadata[METADATA_OFFLOAD_PENDING] as Record<string, number> | undefined) ?? {};
+    const offloadPending = shouldYield ? { ...savedPending } : savedPending;
     if (plan.unmatched.length > 0 && opts.storedRowLookup !== undefined) {
         const needed: string[] = [];
         for (const id of plan.unmatched) {
@@ -2130,17 +2184,6 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             delete offloadPending[id];
         }
     }
-    // Never persist EMPTY memos (#5142): an empty record written into session
-    // metadata changes the persisted-state digest of every session (pinned
-    // byte-for-byte by tests/golden-storage-render) without carrying any
-    // information.
-    const prunedPending = pruneRebaseMemo(offloadPending);
-    if (Object.keys(prunedPending).length > 0) session.metadata[METADATA_OFFLOAD_PENDING] = prunedPending;
-    else delete session.metadata[METADATA_OFFLOAD_PENDING];
-    if (Object.keys(expected).length > 0) session.metadata[METADATA_EXPECTED_REBASE] = expected;
-    else delete session.metadata[METADATA_EXPECTED_REBASE];
-    expectedSize = Object.keys(expected).length;
-
     // Seed/refresh anchors for covered ids present in this pass (including
     // freshly claimed ones — the next churn must re-anchor from post-churn
     // bytes), prune anchors for ids no longer covered, and roll the order
@@ -2171,6 +2214,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     const nextAnchors: Record<string, FoldAnchor> = {};
     let anchorCount = 0;
     for (const id of covered) {
+        if (shouldYield?.()) yield;
         // #2334: enforce the cap WHILE building. The old build-all-then-delete
         // form computed a full normalization + sha256 for every covered id and
         // discarded the overflow — and the discarded ids had no stored anchor
@@ -2263,6 +2307,15 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
             }
         }
     }
+    // Commit the evidence after the last yield. A debounce save can read
+    // session metadata while an asynchronous reconciliation holds its lock.
+    const prunedPending = pruneRebaseMemo(offloadPending);
+    if (Object.keys(prunedPending).length > 0) session.metadata[METADATA_OFFLOAD_PENDING] = prunedPending;
+    else delete session.metadata[METADATA_OFFLOAD_PENDING];
+    expectedSize = Object.keys(expected).length;
+    if (expectedSize > 0) session.metadata[METADATA_EXPECTED_REBASE] = expected;
+    else delete session.metadata[METADATA_EXPECTED_REBASE];
+
     const nextOrder = plan.newOrder.slice(-MAX_ORDER);
     // #2480: roll the positional copy forward in the same window as the order
     // backbone (same slice, same pass), stored self-contained as {ids, canon}

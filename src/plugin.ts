@@ -1382,9 +1382,13 @@ function redactedPayloadDigest(message: CoreMessage): string | null {
     return createHash("sha256").update(block.data, "utf8").digest("hex").slice(0, 16);
 }
 
-export function forkMessageIdentityHash(message: CoreMessage): string {
+function forkMessageIdentityFields(message: CoreMessage) {
     const m = message as CoreMessage & { thinkingSignature?: string; googleThoughtSignature?: string };
-    return forkHash([m.role, m.contentType, m.text ?? null, m.toolName ?? null, m.toolCallId ?? null, m.thinkingSignature ?? null, m.googleThoughtSignature ?? null, m.summaryOfBlockId ?? null, forkToolIsError(m), redactedPayloadDigest(m)]);
+    return [m.role, m.contentType, m.text ?? null, m.toolName ?? null, m.toolCallId ?? null, m.thinkingSignature ?? null, m.googleThoughtSignature ?? null, m.summaryOfBlockId ?? null, forkToolIsError(m), redactedPayloadDigest(m)];
+}
+
+export function forkMessageIdentityHash(message: CoreMessage): string {
+    return forkHash(forkMessageIdentityFields(message));
 }
 
 /** #2077 CoW view equality for rememberPluginMessages' prefix walk: compares
@@ -1476,7 +1480,16 @@ function sessionRevisionOf(session: Session): string {
     const epoch = session.revisionEpoch ?? 0;
     const cache = session.pluginRevisionCache;
     if (cache && cache.epoch === epoch) return cache.revision;
-    const revision = forkSnapshot(session).parentRevision;
+    const { messages, store } = validateForkSource(session);
+    for (let index = 0; index < messages.length; index++) {
+        const message = messages[index]!;
+        validatedForkRef(session, store, message, index, messages.length);
+        // The revision excludes message identities. Preserve the old failure
+        // behavior if a restored record carries a non-scalar identity field.
+        const fields = forkMessageIdentityFields(message);
+        if (fields.some((value) => value !== null && typeof value !== "string" && typeof value !== "boolean" && typeof value !== "number" && value !== undefined)) forkHash(fields);
+    }
+    const revision = forkParentRevision(session, messages.length);
     session.pluginRevisionCache = { epoch, revision };
     return revision;
 }
@@ -1539,6 +1552,7 @@ function reconstructRawTailForFork(session: Session): CoreMessage[] | null {
     if (!store.replicasAvailable()) return reconMiss(session, "replicasUnavailable", store.sidecarDownReason());
     const seqs = store.unifiedTailSeqs(session.id);
     if (!seqs || seqs.length === 0) return reconMiss(session, "empty-tailSeqs", `expected=${expected.length}`);
+    if (seqs.length !== expected.length) return reconMiss(session, "length-mismatch", `rows=${seqs.length} expected=${expected.length}`);
     const rows = store.unifiedTailViewRows(session.id);
     if (!rows) return reconMiss(session, "null-tailViewRows", `seqs=${seqs.length}`);
     const bySeq = new Map<number, string>();
@@ -1552,10 +1566,10 @@ function reconstructRawTailForFork(session: Session): CoreMessage[] | null {
         if (typeof msg.id !== "string" || typeof msg.role !== "string") return reconMiss(session, "bad-row-shape", `seq=${seq}`);
         out.push(msg);
     }
-    if (out.length !== expected.length) return reconMiss(session, "length-mismatch", `rows=${out.length} expected=${expected.length}`);
     for (let i = 0; i < out.length; i += 1) if (out[i]!.id !== expected[i]) return reconMiss(session, "id-mismatch", `index=${i}`);
     const cap = publicSnapshotCapBytes();
-    if (Buffer.byteLength(stableJson(out), "utf8") > cap) return reconMiss(session, "cap-exceeded");
+    // Parsed JSON has the same encoded byte length in either key order.
+    if (Buffer.byteLength(JSON.stringify(out), "utf8") > cap) return reconMiss(session, "cap-exceeded");
     reconMissGate.delete(session.id);
     return out;
 }
@@ -1597,7 +1611,7 @@ function forkSourceOf(session: Session, source?: CoreMessage[] | null): CoreMess
     return source ?? session.pluginSnapshot ?? reconstructRawTailForFork(session) ?? egressOpLogSource(session);
 }
 
-function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
+function validateForkSource(session: Session, source?: CoreMessage[] | null) {
     const messages = forkSourceOf(session, source);
     if (!messages) {
         const capped = session.metadata.publicSnapshotCapped === true;
@@ -1624,28 +1638,34 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
     const indexedHashes = new Set(Object.values(store.byRef).map((entry) => entry.hash));
     if (Object.entries(store.byHash).some(([hash, text]) => !indexedHashes.has(hash) || typeof text !== "string" || createHash("sha256").update(text, "utf8").digest("hex") !== hash)) throw new Error("CCR original payload/index inconsistent");
     if (Object.entries(store.byRef).some(([ref, entry]) => typeof store.byHash[entry.hash] !== "string" || (session.state.messageRefs.byRaw[entry.rawId] !== undefined && (session.state.messageRefs.byRaw[entry.rawId] !== ref || session.state.messageRefs.byRef[ref] !== entry.rawId)))) throw new Error("CCR original alias inconsistent");
-    const orderedMessages = messages.map((m, i): ForkIdentity => {
-        const ref = session.state.messageRefs.byRaw[m.id];
-        // #2620: protected tool calls/results map to the kernel BLOCKED sentinel by design
-        // (kernel assignRefs) — no numeric ref exists and byRef never holds it, so the
-        // bidirectional check applies only to numeric refs; genuine corruption still fails.
-        // #2676: name the offending message in the error — a bare invariant string gave no
-        // clue which of hundreds of snapshot entries broke the mapping.
-        if (!ref || (ref !== BLOCKED_REF && session.state.messageRefs.byRef[ref] !== m.id)) throw new Error(`raw/ref mapping inconsistent (msg ${i + 1}/${messages.length} role=${m.role} tool=${m.toolName ?? "-"} ref=${ref ?? "MISSING"} rawId=${m.id.slice(0, 16)})`);
-        const entry = store.byRef[ref];
-        const placeholder = m.text ? parseStoredPlaceholder(m.text) : null;
-        if ((entry && (entry.rawId !== m.id || typeof store.byHash[entry.hash] !== "string")) || (placeholder && (placeholder.ref !== ref || !entry))) throw new Error("CCR original unavailable or alias inconsistent");
-        return { rawId: m.id, ref: ref === BLOCKED_REF ? null : ref, identityHash: forkMessageIdentityHash(m) };
-    });
-    // #2671 Phase 2b (fork protocol v2): the revision token is now
-    // {sessionId, seq, active block set} — stable across any churn that does
-    // not move the ordered snapshot or the active blocks (v1 hashed the whole
-    // state incl. every CCR payload, so unrelated store activity flipped it;
-    // see forkParentRevisionLegacy). The deep fork checks (orderHash +
-    // byte-exact prefix comparison below) remain the correctness boundary;
-    // the revision is only the cheap early-exit token.
+    return { messages, store };
+}
+
+function validatedForkRef(session: Session, store: ReturnType<typeof contentStoreOf>, m: CoreMessage, index: number, count: number): string | null {
+    const ref = session.state.messageRefs.byRaw[m.id];
+    // #2620: protected tools have BLOCKED refs and no reverse mapping.
+    if (!ref || (ref !== BLOCKED_REF && session.state.messageRefs.byRef[ref] !== m.id)) throw new Error(`raw/ref mapping inconsistent (msg ${index + 1}/${count} role=${m.role} tool=${m.toolName ?? "-"} ref=${ref ?? "MISSING"} rawId=${m.id.slice(0, 16)})`);
+    const entry = store.byRef[ref];
+    const storedReference = m.text ? parseStoredPlaceholder(m.text) : null;
+    if ((entry && (entry.rawId !== m.id || typeof store.byHash[entry.hash] !== "string")) || (storedReference && (storedReference.ref !== ref || !entry))) throw new Error("CCR original unavailable or alias inconsistent");
+    return ref === BLOCKED_REF ? null : ref;
+}
+
+/** #2671: v2 revisions track the snapshot length and active block set.
+ *  Fork adoption still verifies the ordered identities and exact prefix. */
+function forkParentRevision(session: Session, messageCount: number): string {
     const activeBlockSet = session.state.blocks.filter((b) => b.active).map((b) => b.blockId).sort();
-    const parentRevision = forkHash({ sessionId: session.id, seq: orderedMessages.length, blockSet: activeBlockSet });
+    return forkHash({ sessionId: session.id, seq: messageCount, blockSet: activeBlockSet });
+}
+
+function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
+    const { messages, store } = validateForkSource(session, source);
+    const orderedMessages = messages.map((m, index): ForkIdentity => ({
+        rawId: m.id,
+        ref: validatedForkRef(session, store, m, index, messages.length),
+        identityHash: forkMessageIdentityHash(m),
+    }));
+    const parentRevision = forkParentRevision(session, orderedMessages.length);
     return { protocolVersion: 2, status: "exact", sessionId: session.id, parentRevision, orderHash: forkOrderHash(orderedMessages), orderedMessages, messages: messages.map((m, i) => ({ rawId: m.id, ref: orderedMessages[i]!.ref, role: m.role, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId, contentType: m.contentType, toolIsError: forkToolIsError(m) })) };
 }
 

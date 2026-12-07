@@ -949,14 +949,42 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         return;
     }
     if (req.method === "POST" && req.url === "/__bili/plugin/tool") {
+        const caller = new AbortController();
+        const onClose = (): void => { if (!res.writableEnded) caller.abort(); };
+        res.on("close", onClose);
+        if (res.destroyed) onClose();
+        // A destroyed response can precede its close event. Recheck at every
+        // signal read, including the final check before committing a summary.
+        const signal = new Proxy(caller.signal, {
+            get(target, property) {
+                if (property === "aborted" && res.destroyed && !res.writableEnded) onClose();
+                const value = Reflect.get(target, property, target);
+                return typeof value === "function" ? value.bind(target) : value;
+            },
+        });
+        // The tool can finish after the socket closes. Suppress its late writes.
+        const response = new Proxy(res, {
+            get(target, property) {
+                if (property === "writeHead" || property === "end") return (...args: unknown[]) => {
+                    if (target.destroyed || caller.signal.aborted) return target;
+                    return Reflect.apply(Reflect.get(target, property, target), target, args);
+                };
+                return Reflect.get(target, property, target);
+            },
+        });
         try {
+            if (caller.signal.aborted || res.destroyed) return;
             const body = await readBody(req);
+            if (caller.signal.aborted || res.destroyed) return;
             const webOrigin = `http://${opts.host === "0.0.0.0" ? "localhost" : opts.host}:${req.socket?.localPort ?? opts.port}`;
-            return await handlePluginTool(body.toString("utf8"), res, { core, config, log, webOrigin, inlineLane: opts.inlineLane === true });
+            return await handlePluginTool(body.toString("utf8"), response, { core, config, log, webOrigin, inlineLane: opts.inlineLane === true, signal });
         } catch (err) {
+            if (res.destroyed || caller.signal.aborted) return;
             res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: false, error: String(err) }));
             return;
+        } finally {
+            res.off("close", onClose);
         }
     }
     if (req.method === "POST" && req.url === "/__bili/plugin/register") {
