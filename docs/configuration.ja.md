@@ -171,7 +171,7 @@
 | `network.upstreamTimeoutMs` | number | 720000 | BILI_UPSTREAM_TIMEOUT_MS | 単一の上流呼び出しに対する絶対上限（12分は、遅い深層思考モデルをカバーする）。 |
 | `network.upstreamFirstByteMs` | number | = upstreamTimeoutMs (resolved; 720000 when unset) | BILI_UPSTREAM_FIRST_BYTE_MS | フェーズ1の予算：リクエスト送信 → 最初のレスポンスバイト（undiciは最初のボディデータ付近でfetchを解決する）。未設定の場合、解決済みの上流タイムアウト（upstreamTimeoutMs）に従う — BILI_UPSTREAM_TIMEOUT_MS を12分以上に引き上げるデプロイメントを含む（#5917 レビュー：定数 720000 のフォールバックはそれらを静かに再制限してしまう）— したがって動作は変更されない；より厳格なデプロイメントはオプトインする（#5904：リクエストを受け入れるが以前は応答しなかったスタックした上流は、クライアントが中断するまで静かにハングしていた）。最初のバイト後、チャンク間の沈黙は引き続き完全な upstreamTimeoutMs によって管理される（#1706/#1714 の保証）。この値が upstreamTimeoutMs 未満に設定されると、最初のバイトのタイムアウトは独自の失敗クラス upstream-headers-timeout となる — レスポンスバイトがゼロであるため、bili はリクエスト全体を一度で失敗させるのではなく、既存のリトライ予算（BILI_REPLAY_RETRY_MAX、デフォルト 3）の下でプロキシ内でリプレイする；ストリーム中（ボディ）のアイドルタイムアウトは upstream-timeout のままであり、リトライされない。未設定の場合、動作は以前とバイト単位で同一である（#5807/#5831）。リリースゲートは 120000 を設定する。 |
 | `network.requestWatchdogMs` | number | 2× upstreamTimeoutMs | BILI_REQUEST_WATCHDOG_MS | 呼び出しごとのタイマーが設定されていなくても、スタックした上流ソケットを強制中断する絶対的なウォッチドッグ。 |
-| `network.keepAliveTimeoutMs` | number | 5000 | BILI_KEEP_ALIVE_TIMEOUT_MS | プールされた上流ソケットのアイドルキープアライブタイムアウト。 |
+| `network.keepAliveTimeoutMs` | number | 180000 | BILI_KEEP_ALIVE_TIMEOUT_MS | クライアントからの HTTP 接続のアイドルキープアライブタイムアウト（ミリ秒）。 |
 | `network.clientErrorBackstopMs` | number | 30000 | BILI_CLIENT_ERROR_BACKSTOP_MS | コミットされたレスポンスの読み取りを停止したクライアント接続を中断するバックストップ。 |
 | `network.exposureLogIntervalMs` | number | 3600000 (0 disables the log) | BILI_EXPOSURE_LOG_INTERVAL_MS | バインドアドレス公開の警告がログに繰り返し表示される間隔；0 で完全に無効化。 |
 | `network.streamKeepAliveMs` | number | 15000 (0 disables) | BILI_STREAM_KEEPALIVE_MS | モデルチャンク間の下流ストリームキープアライブピン間隔；0 でピンを無効化。 |
@@ -978,7 +978,7 @@
     "replayRetryMax": 3,                  // attempts after transient upstream 429/5xx
     "replayRetryBaseMs": 1500,            // backoff base; 0 disables the delay
     "maxShrinkPerCompress": 0.4,          // max fraction (0,1] one compress may shrink; omit = no steering
-    "keepAliveTimeoutMs": 5000,           // client-facing socket keep-alive
+    "keepAliveTimeoutMs": 180000,           // client-facing socket keep-alive
     "clientErrorBackstopMs": 30000,       // half-open client socket destroy backstop
     "exposureLogIntervalMs": 3600000,     // [exposure] telemetry interval; 0 disables
     "streamKeepAliveMs": 15000,           // SSE keepalive during upstream silence; 0 disables
@@ -2017,7 +2017,7 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_IMAGE_TOKEN_CAP` | `imageTokenCap` | unset (uncapped) |
 | `BILI_INGEST_BODY_BYTES` | `network.ingestBodyBytes` | 0 |
 | `BILI_INVARIANT_JUDGE` | `diagnostics.invariantJudge` | true |
-| `BILI_KEEP_ALIVE_TIMEOUT_MS` | `network.keepAliveTimeoutMs` | 5000 |
+| `BILI_KEEP_ALIVE_TIMEOUT_MS` | `network.keepAliveTimeoutMs` | 180000 |
 | `BILI_LOG_BUDGET_BYTES` | `diagnostics.logBudgetBytes` | 268435456 (256 MiB, floor 1 MiB) |
 | `BILI_LOG_MASK_HOSTS` | `maskHosts` | true |
 | `BILI_LOG_RETENTION_HOURS` | `diagnostics.logRetentionHours` | 48 (floor 1) |
@@ -2163,7 +2163,7 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_UPSTREAM_TIMEOUT_MS` | アップストリームリクエストのアイドル予算 (ms): 最初のバイトまでの時間とボディチャンク間の時間 (デフォルト `720000` = 12 分)。チャンクを生成し続ける健全なストリームは飛行中に切断されることはありません; 沈黙しているものは切断されます。同じ値が基礎となる HTTP クライアントのトランスポートタイムアウトを駆動するため、この単一のノブがローカルモデルの長時間プリフィルをエンドツーエンドで制限します (#551)。 |
 | `BILI_CA_FILE` | bili 自身のアップストリーム TLS 信頼用の追加ルート CA を含む PEM ファイルへのパス (#3776)。HTTPS/暗号化接続スキャンを行うセキュリティソフトウェア (Kaspersky、エンタープライズ DLP) または企業 MITM プロキシは、独自の CA でアップストリームを再署名します: ブラウザは OS 証明書ストア経由でそれを信頼しますが、Node の fetch は組み込みルートと `NODE_EXTRA_CA_CERTS` のみを読み取ります — したがって、マシンの他の部分が正常に接続している間に bili は `SELF_SIGNED_CERT_IN_CHAIN` で失敗します。スキャナ/ベンダーのルートを PEM にエクスポートし、これ (または `NODE_EXTRA_CA_CERTS`) を設定してください; あるいは、ソフトウェアの HTTPS 検査から node.exe を除外してください。ファイルは Node の組み込みルートと `NODE_EXTRA_CA_CERTS` エントリと Merged され、決して置き換えられません。未設定 = 今日のデフォルトの信頼、バイト単位で一致。ファイル設定キー: `network.caFile`。 |
 | ~~`BILI_STREAM_STALL_MS`~~ | **#1714 で削除** (#1452 のオプトインストリーミングフェーズストールガードは廃止)。#1706 で、古い `400` エクスポートがすべての思考フェーズの沈黙を偽の切り詰めに変えました; ローカルモデルデプロイメントはストリーム中 (思考フェーズ、長時間プリフィル) に正しく数分間沈黙するため、すべての人にとって安全な有限なサブ予算はありませんでした。上流の沈黙 — プリフィルとストリーム中を問わず — は現在、常にオンである `BILI_UPSTREAM_TIMEOUT_MS` のアイドル予算 (デフォルト 12 分、調整可能) によってのみ制限されます。古い値は無視されます; bili は起動時に一度だけ古いエクスポートを特定します (`no longer read`) — シェルプロファイルから削除してください。 |
-| `BILI_KEEP_ALIVE_TIMEOUT_MS` | クライアント向けソケットの keep-alive タイムアウト (ms) (デフォルト `5000`、Node の暗黙のデフォルトに一致; #1452)。アイドルのクライアント接続は Node の組み込みリーパーによってクリーンな FIN で刈り取られます; これにより、以前は暗黙的だった値を明示的かつ設定可能にし、刈り取りは接続ライフサイクル台帳 (デバッグログ) で `reason=idle-timeout` として分類されます。数値でない場合や非正の値は `5000` にフォールバックします。 |
+| `BILI_KEEP_ALIVE_TIMEOUT_MS` | クライアント向けソケットの keep-alive タイムアウト (ms) (デフォルト `180000`; #1452)。アイドルのクライアント接続は Node の組み込みリーパーによってクリーンな FIN で刈り取られます; これにより、以前は暗黙的だった値を明示的かつ設定可能にし、刈り取りは接続ライフサイクル台帳 (デバッグログ) で `reason=idle-timeout` として分類されます。数値でない場合や非正の値は `180000` にフォールバックします。 |
 | `BILI_EXPOSURE_LOG_INTERVAL_MS` | 周期的な長期間露出テレメトリ行 `[exposure] uptime=… liveConns=… tcpHandles=… handles=… sessions=… blindTunnels=… inFlight=…` の間隔 (ms) (デフォルト `3600000` = 毎時; #1452)。`0` で無効にします。ソケットハンドルのリークとゾンビ接続が、事後の法医学ではなく、長時間実行ログに表示されるように存在します。 |
 | `BILI_CLIENT_ERROR_BACKSTOP_MS` | clientError ドレインパスのターミナルバックストップ (ms) (#1529、#1452 アイテム 1 のフォローアップ): 300ms のドレイン bailout が FIN を決して送信しないピアを持つ接続を `end()` した後、ソケットはそれ以外の場合、私たちの側で半開き状態で無限に座り続けます — keep-alive リーパーは完了したレスポンスをキーとし、Node はデフォルトで SO_KEEPALIVE を有効にしません。この bailout 後の沈黙が経過した後、プロキシはソケットを破棄し、接続ライフサイクル台帳で独自の警告マーカーとともに `reason=clienterror-backstop` として分類します。#1452 の RST シグネチャに対して安全です: ソケットはウィンドウ全体で `resume()` ドレインされているため、破棄には未読の残存バイトがありません。デフォルトは `30000`; `0` でピアの死まで保持する現状を復元します。数値でない場合や負の値は `30000` にフォールバックします。 |
 | `BILI_POST_RESPONSE_LINGER_MS` | 完了したレスポンス後のグレースフルクローズ予算 (ms) (#1982): プロキシが最後のレスポンス直後にクライアント接続のクローズを開始する場合 (例: `Connection: close`)、ピアのクローズシグナル — TCP FIN または TLS close_notify、これは私たちの最終バイトが受信+ACK された後にのみ到着可能 — を待ってソケットを開いたままにします — その後クリーンにクローズします; 予算内にシグナルが到着しない場合、ソケットはそれでも破棄され、`reason=linger-backstop` (警告行) として分類されます。これにより、クライアント側で未 ACK のバイトを RST に競合させる可能性のある中断的な破棄が除去されます (nginx `lingering_time` と同等)。デフォルトは `5000`; 数値でない場合や非正の値は `5000` にフォールバックします。エラー駆動のクローズ、ハンドシェイク前の破棄、clientError ドレイン (#1529)、アイドルリーパーは意図的に影響を受けません。 |

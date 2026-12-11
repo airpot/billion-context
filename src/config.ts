@@ -2420,7 +2420,7 @@ type FileConfig = {
         upstreamFirstByteMs?: number;
         /** Request watchdog budget (was BILI_REQUEST_WATCHDOG_MS; default 2× upstream timeout). */
         requestWatchdogMs?: number;
-        /** Server keep-alive timeout (was BILI_KEEP_ALIVE_TIMEOUT_MS; default 5000). */
+        /** Idle timeout for client-facing HTTP connections (default 180000 ms). */
         keepAliveTimeoutMs?: number;
         /** Client-error backstop (was BILI_CLIENT_ERROR_BACKSTOP_MS; default 30000). */
         clientErrorBackstopMs?: number;

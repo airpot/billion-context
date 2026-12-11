@@ -514,7 +514,7 @@ bili --bin /path/to/client   # launcher: spawn this exact client binary instead 
 
 ### 接続のライフサイクルの調整（#1982）
 
-クライアントとの接続は、最後の応答のあとで穏やかに閉じます：プロキシが閉じるとき（`Connection: close`）は、ソケットを解放する前に、クライアントからの閉じる合図を最大 `BILI_POST_RESPONSE_LINGER_MS`（デフォルト `5000`）まで待つので、接続をプールするクライアントは、競合するバイトによる RST ではなく、きれいな EOF を受け取ります。関連するつまみ：`BILI_KEEP_ALIVE_TIMEOUT_MS`（アイドルの回収の猶予、デフォルト `5000`）と `BILI_CLIENT_ERROR_BACKSTOP_MS`（エラーの吐き出しの経路の最後の歯止め、デフォルト `30000`） — 詳しい意味は [docs/configuration.md](docs/configuration.md#environment-variables) にあります。
+クライアントとの接続は、最後の応答のあとで穏やかに閉じます：プロキシが閉じるとき（`Connection: close`）は、ソケットを解放する前に、クライアントからの閉じる合図を最大 `BILI_POST_RESPONSE_LINGER_MS`（デフォルト `5000`）まで待つので、接続をプールするクライアントは、競合するバイトによる RST ではなく、きれいな EOF を受け取ります。関連するつまみ：`BILI_KEEP_ALIVE_TIMEOUT_MS`（アイドルの回収の猶予、デフォルト `180000` ミリ秒）と `BILI_CLIENT_ERROR_BACKSTOP_MS`（エラーの吐き出しの経路の最後の歯止め、デフォルト `30000`） — 詳しい意味は [docs/configuration.md](docs/configuration.md#environment-variables) にあります。
 
 ### 自己アップデート
 

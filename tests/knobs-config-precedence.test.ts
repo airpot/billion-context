@@ -76,7 +76,7 @@ test("defaults: no env, no file", () => {
     assert.equal(knobs.replayBaseDelayMs(), REPLAY_BASE_DELAY_MS);
     assert.equal(knobs.maxShrinkPerCompress(), undefined);
     assert.equal(knobs.requestWatchdogBudgetMs(), 2 * UPSTREAM_TIMEOUT_MS);
-    assert.equal(knobs.keepAliveTimeoutMs(), 5000);
+    assert.equal(knobs.keepAliveTimeoutMs(), 180_000);
     assert.equal(knobs.clientErrorBackstopMs(), 30_000);
     assert.equal(knobs.exposureLogIntervalMs(), 3_600_000);
     assert.equal(knobs.streamKeepAliveMs(), 15_000);
@@ -194,11 +194,12 @@ test("file tier: every migrated block resolves from the config file", () => {
 });
 
 test("env tier always wins over the file (live test seams)", () => {
-    setConfig({ network: { upstreamTimeoutMs: 60000, replayRetryMax: 5, postResponseLingerMs: 12345 }, persist: { enabled: false }, diagnostics: { renderNone: true, compressProtocol: "text" } });
+    setConfig({ network: { upstreamTimeoutMs: 60000, replayRetryMax: 5, postResponseLingerMs: 12345, keepAliveTimeoutMs: 7000 }, persist: { enabled: false }, diagnostics: { renderNone: true, compressProtocol: "text" } });
     withEnv({
         BILI_UPSTREAM_TIMEOUT_MS: "999",
         BILI_REPLAY_RETRY_MAX: "2",
         BILI_POST_RESPONSE_LINGER_MS: "777",
+        BILI_KEEP_ALIVE_TIMEOUT_MS: "9000",
         BILI_PERSIST: "1",
         ACP_RENDER_NONE: "",
         ACP_COMPRESS_PROTOCOL: "tools",
@@ -206,6 +207,7 @@ test("env tier always wins over the file (live test seams)", () => {
         assert.equal(knobs.upstreamTimeoutMs(), 999);
         assert.equal(knobs.replayMaxAttempts(), 2);
         assert.equal(knobs.postResponseLingerMs(), 777);
+        assert.equal(knobs.keepAliveTimeoutMs(), 9000);
         // persistEnabled env tier: only "0"/"false" disable; "1" forces on over file false
         assert.equal(knobs.persistEnabled(), true);
         // a SET (even empty) env var owns the knob: historical truthy check
@@ -214,8 +216,9 @@ test("env tier always wins over the file (live test seams)", () => {
         // "tools" !== "text" → false; the file's "text" is likewise ignored
         assert.equal(knobs.forceTextProtocol(), false);
     });
-    withEnv({ BILI_PERSIST: "false" }, () => {
+    withEnv({ BILI_PERSIST: "false", BILI_KEEP_ALIVE_TIMEOUT_MS: "invalid" }, () => {
         assert.equal(knobs.persistEnabled(), false);
+        assert.equal(knobs.keepAliveTimeoutMs(), 180_000);
     });
 });
 

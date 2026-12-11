@@ -217,10 +217,10 @@ export function requestWatchdogBudgetMs(): number {
     return Number.isFinite(v) ? Math.floor(v) : 2 * upstreamTimeoutMs();
 }
 
-/** BILI_KEEP_ALIVE_TIMEOUT_MS > network.keepAliveTimeoutMs > 5000. */
+/** BILI_KEEP_ALIVE_TIMEOUT_MS > network.keepAliveTimeoutMs > 180000. */
 export function keepAliveTimeoutMs(): number {
     const v = tNum("BILI_KEEP_ALIVE_TIMEOUT_MS", fileNetwork().keepAliveTimeoutMs);
-    return Number.isInteger(v) && v > 0 ? v : 5_000;
+    return Number.isInteger(v) && v > 0 ? v : 180_000;
 }
 
 /** BILI_CLIENT_ERROR_BACKSTOP_MS > network.clientErrorBackstopMs > 30000. */

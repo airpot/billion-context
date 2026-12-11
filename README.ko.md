@@ -507,7 +507,7 @@ bili --bin /path/to/client   # launcher: spawn this exact client binary instead 
 
 ### 연결 수명 주기 튜닝 (#1982)
 
-클라이언트 측 연결은 최종 응답 후 우아하게 닫힙니다. 프록시가 닫기를 시작하면(`Connection: close`), 소켓을 해제하기 전에 클라이언트의 닫기 신호를 최대 `BILI_POST_RESPONSE_LINGER_MS`(기본값 `5000`)만큼 기다리므로, 풀링하는 클라이언트는 경합하는 바이트로 인한 RST 대신 깔끔한 EOF를 받습니다. 관련 노브: `BILI_KEEP_ALIVE_TIMEOUT_MS`(유휴 회수 예산, 기본값 `5000`)와 `BILI_CLIENT_ERROR_BACKSTOP_MS`(오류 드레인 경로의 최종 안전장치, 기본값 `30000`) — 전체 의미는 [docs/configuration.md](docs/configuration.md#environment-variables)에 있습니다.
+클라이언트 측 연결은 최종 응답 후 우아하게 닫힙니다. 프록시가 닫기를 시작하면(`Connection: close`), 소켓을 해제하기 전에 클라이언트의 닫기 신호를 최대 `BILI_POST_RESPONSE_LINGER_MS`(기본값 `5000`)만큼 기다리므로, 풀링하는 클라이언트는 경합하는 바이트로 인한 RST 대신 깔끔한 EOF를 받습니다. 관련 노브: `BILI_KEEP_ALIVE_TIMEOUT_MS`(유휴 회수 예산, 기본값 `180000` ms)와 `BILI_CLIENT_ERROR_BACKSTOP_MS`(오류 드레인 경로의 최종 안전장치, 기본값 `30000`) — 전체 의미는 [docs/configuration.md](docs/configuration.md#environment-variables)에 있습니다.
 
 ### 자체 업데이트
 
