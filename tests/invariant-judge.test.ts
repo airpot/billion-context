@@ -607,6 +607,20 @@ test("#4401 steady-state plugin fold: covered cells absent + pair riding -> gree
   assert.equal(v.matched, 4);
 });
 
+test("#4401 tagged compress receipt still marks a fold", () => {
+  const head = mk("user", "text", "preamble");
+  const old = mk("assistant", "text", "old reply");
+  const [call, receipt] = compressPair("tagged-fold");
+  const taggedReceipt = { ...receipt!, text: `${TAG}\n${receipt!.text}` };
+  const entry = [head, old, call!, receipt!];
+  const exit = [head, call!, taggedReceipt];
+  const opts = { coveredIds: new Set([old.id]) };
+  const verdict = judgeInboundOutbound(entry, exit, opts);
+  assert.equal(verdict.ok, true, JSON.stringify(verdict.violations));
+  assert.equal(verdict.folded, true);
+  assert.equal(judgeInboundOutbound(entry, [head, call!, { ...taggedReceipt, toolName: "unrelated" }], opts).ok, false);
+});
+
 test("#4401 negative control: same shape WITHOUT host coverage state -> red (the verdict rides on real state, not on the receipt alone)", () => {
   const head = mk("user", "text", "preamble");
   const c1 = mk("assistant", "text", "old-1");

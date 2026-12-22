@@ -117,6 +117,20 @@ test("Responses retains filtered deltas and reasoning when completion has no out
     assert.deepEqual(captured(result.session).map((m) => [m.contentType, m.text]), [["reasoning", "thinking"], ["text", "answer"]]);
 });
 
+test("Responses handoff retains streamed text when done snapshots omit it (#8941)", async () => {
+    const item = (id: string, text?: string) => ({ id, type: "message", role: "assistant", content: [{ type: "output_text", text }] });
+    const chunks = [
+        event({ type: "response.output_text.delta", output_index: 0, item_id: "first", delta: "answer" }),
+        event({ type: "response.output_item.done", output_index: 0, item: item("first", "") }),
+        event({ type: "response.output_text.delta", output_index: 1, item_id: "second", delta: "draft" }),
+        event({ type: "response.output_text.delta", output_index: 2, item_id: "discarded", delta: "wrong item" }),
+        event({ type: "response.completed", response: { output: [item("first"), item("second", "authoritative"), item("replacement", "")] } }),
+    ];
+    const result = await serve("responses", true, chunks);
+    assert.deepEqual(result.wire, (await serve("responses", true, chunks, { capture: false })).wire);
+    assert.deepEqual(captured(result.session).filter((m) => m.contentType === "text").map((m) => m.text), ["answer", "authoritative"]);
+});
+
 test("handoff captures flushed prose tails and preserves thinking bytes", async () => {
     for (const protocol of ["openai", "responses"] as const) {
         const thinking = "think \x3cacp tokens=\"1\"\x3em00002\x3c/acp\x3e";

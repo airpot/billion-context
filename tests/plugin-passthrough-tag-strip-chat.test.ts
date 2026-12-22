@@ -59,6 +59,33 @@ function chatChunk(delta: Record<string, unknown>, extra: Record<string, unknown
 
 const DONE = "data: [DONE]\n\n";
 
+for (const protocol of ["openai", "google"] as const) {
+    const frame = (index: number, text: string, finish: boolean): string => {
+        const payload = protocol === "openai"
+            ? { choices: [{ index, delta: text ? { content: text } : {}, finish_reason: finish ? "stop" : null }] }
+            : { candidates: [{ index, content: { role: "model", parts: text ? [{ text }] : [] }, ...(finish && { finishReason: "STOP" }) }] };
+        return `data: ${JSON.stringify(payload)}\n\n`;
+    };
+
+    test(`${protocol}: secondary finish does not complete a cut primary stream (#8941)`, async () => {
+        const out: string[] = [];
+        await pipePluginChatWithStrip(streamOf([frame(0, "main text", false), frame(1, "", true)]), makeRes(out), protocol);
+        const text = out.join("");
+        assert.match(text, /main text/);
+        assert.match(text, protocol === "openai" ? /upstream_stream_truncated/ : /UNAVAILABLE/);
+    });
+
+    test(`${protocol}: primary finish still completes after a secondary finish (#8941)`, async () => {
+        const out: string[] = [];
+        const frames = [frame(0, "main text", false), frame(1, "", true), frame(0, "", true)];
+        if (protocol === "openai") frames.push(DONE);
+        await pipePluginChatWithStrip(streamOf(frames), makeRes(out), protocol);
+        const text = out.join("");
+        assert.match(text, /main text/);
+        assert.doesNotMatch(text, /upstream_stream_truncated|UNAVAILABLE/);
+    });
+}
+
 test("plugin chat passthrough strips render tags from delta.content", async () => {
     const out: string[] = [];
     const res = makeRes(out);

@@ -3702,7 +3702,7 @@ export async function pipePluginChatWithStrip(
             // render-tag tail on each event, releasing fragments before they can be
             // recognized and silently disabling stripping.
             if (ch && typeof ch["finish_reason"] === "string" && ch["finish_reason"] !== "") {
-                finalFinishReason = ch["finish_reason"] as string;
+                if ((ch.index ?? ci) === 0) finalFinishReason = ch["finish_reason"];
                 isTerminal = true;
             }
             const d = ch?.["delta"];
@@ -4010,9 +4010,11 @@ export async function pipePluginChatWithStrip(
                 // Gemini's terminal event IS this chunk — the client throws when
                 // a stream ends without one, so `lastChunkMeta` carries it for
                 // the synthetic tail (see syntheticTail).
-                finalFinishReason = cand["finishReason"] as string;
-                sawTerminal = true;
-                lastChunkMeta = { ...lastChunkMeta, finishReason: finalFinishReason };
+                if ((cand.index ?? ci) === 0) {
+                    finalFinishReason = cand["finishReason"];
+                    sawTerminal = true;
+                    lastChunkMeta = { ...lastChunkMeta, finishReason: finalFinishReason };
+                }
                 isTerminal = true;
             }
             const content = cand["content"];
@@ -4248,8 +4250,9 @@ export async function pipePluginChatWithStrip(
                     else if (protocol === "openai") {
                         const choices = ev["choices"];
                         if (Array.isArray(choices)) {
-                            for (const c of choices) {
-                                const fr = c && typeof c === "object" ? (c as Record<string, unknown>)["finish_reason"] : undefined;
+                            for (const [index, choice] of choices.entries()) {
+                                if (!choice || typeof choice !== "object" || (choice.index ?? index) !== 0) continue;
+                                const fr = choice["finish_reason"];
                                 if (typeof fr === "string" && fr.length > 0) {
                                     finalFinishReason = fr;
                                     turnTerminal = fr;
@@ -4264,8 +4267,9 @@ export async function pipePluginChatWithStrip(
                         // to the same value below).
                         const candidates = ev["candidates"];
                         if (Array.isArray(candidates)) {
-                            for (const c of candidates) {
-                                const fr = c && typeof c === "object" ? (c as Record<string, unknown>)["finishReason"] : undefined;
+                            for (const [index, candidate] of candidates.entries()) {
+                                if (!candidate || typeof candidate !== "object" || (candidate.index ?? index) !== 0) continue;
+                                const fr = candidate["finishReason"];
                                 if (typeof fr === "string" && fr.length > 0) {
                                     finalFinishReason = fr;
                                     turnTerminal = fr.toLowerCase();
@@ -4691,6 +4695,7 @@ export async function pipePluginResponsesWithStrip(
         replyBytes += Buffer.byteLength(text) + (existing ? 0 : 128);
         if (replyBytes > HANDOFF_REPLY_MAX_BYTES) { replyDropped = true; replyItems.clear(); reply.discard(); return; }
         const item = existing ?? (reasoning ? { type: "reasoning", summary: [] } : { type: "message", role: "assistant", content: [] });
+        if (item.id === undefined && typeof meta.item_id === "string") item.id = meta.item_id;
         const field = reasoning ? "summary" : "content";
         const parts = (Array.isArray(item[field]) ? item[field] : []) as Array<{ type: string; text: string }>;
         const at = Number(meta[reasoning ? "summary_index" : "content_index"] ?? 0);
@@ -4700,6 +4705,21 @@ export async function pipePluginResponsesWithStrip(
         parts[at] = part;
         item[field] = parts;
         replyItems.set(index, item);
+    };
+    // Done snapshots may omit text the client already received as deltas.
+    // Recover it for handoff without changing the forwarded SSE (#8941).
+    const mergeReplyText = (item: Record<string, unknown>, previous?: Record<string, unknown>) => {
+        if (item.type !== "message" || previous?.type !== "message"
+            || (item.id != null && previous.id != null && item.id !== previous.id)
+            || !Array.isArray(item.content) || !Array.isArray(previous.content)) return item;
+        const priorParts = previous.content;
+        const content = item.content.map((part, index) => {
+            const prior = priorParts[index];
+            if (part?.type !== "output_text" || (part.text != null && part.text !== "")
+                || prior?.type !== "output_text" || typeof prior.text !== "string") return part;
+            return { ...part, text: prior.text };
+        });
+        return { ...item, content };
     };
     let replyCompleted = false;
     // #2328 Q2/Q4 — see the chat-pipe twin.
@@ -5273,7 +5293,10 @@ export async function pipePluginResponsesWithStrip(
                         let rebuild = hadEchoText || retryRewritePending();
                         if (rebuild) evOut = stripResponsesText(ev, dropEmission, requestText);
                         rewriteRetryIds(evOut);
-                        if (reply && type === "response.output_item.done" && evOut["item"] && typeof evOut["item"] === "object") replyItems.set(Number(evOut["output_index"] ?? 0), evOut["item"] as Record<string, unknown>);
+                        if (reply && type === "response.output_item.done" && evOut["item"] && typeof evOut["item"] === "object") {
+                            const index = Number(evOut["output_index"] ?? 0);
+                            replyItems.set(index, mergeReplyText(evOut["item"] as Record<string, unknown>, replyItems.get(index)));
+                        }
                         const doneText = responsesEventText(evOut, true);
                         heldVisibleChars += doneText.length;
                         answerProse += doneText;
@@ -5332,7 +5355,10 @@ export async function pipePluginResponsesWithStrip(
                         rewriteRetryIds(evOut);
                         if (type === "response.completed") {
                             const response = evOut["response"] as Record<string, unknown> | undefined;
-                            const output = Array.isArray(response?.["output"]) && response["output"].length ? response["output"] : [...replyItems.entries()].sort(([a], [b]) => a - b).map(([, item]) => item);
+                            const terminalOutput = response?.output;
+                            const output = Array.isArray(terminalOutput) && terminalOutput.length
+                                ? terminalOutput.map((item, index) => reply && item && typeof item === "object" ? mergeReplyText(item, replyItems.get(index)) : item)
+                                : [...replyItems.entries()].sort(([a], [b]) => a - b).map(([, item]) => item);
                             captureHandoffJson(reply, "responses", { ...response, output });
                             replyCompleted = true;
                         } else reply?.discard();
